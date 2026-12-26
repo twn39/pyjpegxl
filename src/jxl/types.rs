@@ -3,20 +3,32 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 /// Image metadata returned by decode.
-#[pyclass(get_all, from_py_object)]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct Metadata {
+    #[pyo3(get)]
     pub width: u32,
+    #[pyo3(get)]
     pub height: u32,
+    #[pyo3(get)]
     pub num_color_channels: u32,
+    #[pyo3(get)]
     pub has_alpha: bool,
+    #[pyo3(get)]
     pub exif: Option<Vec<u8>>,
+    #[pyo3(get)]
     pub xmp: Option<Vec<u8>>,
+    #[pyo3(get)]
     pub icc: Option<Vec<u8>>,
+    #[pyo3(get)]
     pub bits_per_sample: u32,
+    #[pyo3(get)]
     pub intensity_target: f32,
+    #[pyo3(get)]
     pub min_nits: f32,
+    #[pyo3(get)]
     pub orientation: u32,
+    pub boxes: Vec<(String, Vec<u8>)>,
 }
 
 #[pymethods]
@@ -26,9 +38,17 @@ impl Metadata {
         self.icc.as_ref().map(|b| PyBytes::new(py, b))
     }
 
+    #[getter]
+    fn boxes<'py>(&self, py: Python<'py>) -> Vec<(String, Bound<'py, PyBytes>)> {
+        self.boxes
+            .iter()
+            .map(|(tag, data)| (tag.clone(), PyBytes::new(py, data)))
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Metadata(width={}, height={}, num_color_channels={}, has_alpha={}, bits_per_sample={}, orientation={}, has_exif={}, has_xmp={}, has_icc={}, intensity_target={}, min_nits={})",
+            "Metadata(width={}, height={}, num_color_channels={}, has_alpha={}, bits_per_sample={}, orientation={}, has_exif={}, has_xmp={}, has_icc={}, num_boxes={}, intensity_target={}, min_nits={})",
             self.width,
             self.height,
             self.num_color_channels,
@@ -38,6 +58,7 @@ impl Metadata {
             self.exif.is_some(),
             self.xmp.is_some(),
             self.icc.is_some(),
+            self.boxes.len(),
             self.intensity_target,
             self.min_nits
         )

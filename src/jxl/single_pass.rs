@@ -367,7 +367,7 @@ fn run_decoder_loop(
             return Err("Decoder did not finish producing full image frame".into());
         }
 
-        let (exif, xmp, final_icc) = boxes.take_metadata(decoder_icc);
+        let (exif, xmp, final_icc, custom_boxes) = boxes.take_metadata(decoder_icc);
 
         let actual_bits = match selected_dtype {
             JxlDataType::Uint8 => 8,
@@ -389,6 +389,7 @@ fn run_decoder_loop(
                 intensity_target,
                 min_nits,
                 orientation,
+                boxes: custom_boxes,
             },
             total_channels,
         ))

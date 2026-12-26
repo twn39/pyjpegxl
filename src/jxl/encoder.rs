@@ -1,5 +1,6 @@
 use crate::common::guards::EncoderGuard;
 use crate::common::runner::{get_shared_c_runner, ActiveCallGuard};
+use crate::jxl::boxes::validate_custom_box_type;
 use crate::jxl::types::EncoderSpeed;
 use jpegxl_rs::encode::{ColorEncoding, EncoderFrame, Metadata as JxlMetadata};
 use jpegxl_rs::encoder_builder;
@@ -15,12 +16,45 @@ use jpegxl_sys::encoder::encode::{
     JxlEncoderSetParallelRunner, JxlEncoderStatus, JxlEncoderUseBoxes, JxlEncoderUseContainer,
 };
 use numpy::{Element, PyReadonlyArrayDyn, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyTuple};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::ptr;
+
+pub type BoxSpec = ([u8; 4], Vec<u8>, bool);
+
+fn parse_boxes_arg(boxes: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<BoxSpec>> {
+    let Some(obj) = boxes else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::new();
+    for item in obj.try_iter()? {
+        let entry = item?;
+        let tuple = entry.cast::<PyTuple>().map_err(|_| {
+            PyTypeError::new_err(
+                "Each box entry must be a (fourcc, data) or (fourcc, data, compress) tuple",
+            )
+        })?;
+        let len = tuple.len();
+        if len != 2 && len != 3 {
+            return Err(PyValueError::new_err(format!(
+                "Each box tuple must have 2 or 3 elements, got {len}"
+            )));
+        }
+        let tag: String = tuple.get_item(0)?.extract()?;
+        let fourcc = validate_custom_box_type(&tag).map_err(PyValueError::new_err)?;
+        let data: Vec<u8> = tuple.get_item(1)?.extract()?;
+        let compress: bool = if len == 3 {
+            tuple.get_item(2)?.extract()?
+        } else {
+            false
+        };
+        parsed.push((fourcc, data, compress));
+    }
+    Ok(parsed)
+}
 
 fn checked_expected_len(width: u32, height: u32, num_channels: u32) -> Result<usize, String> {
     (width as usize)
@@ -53,6 +87,7 @@ fn encode_with_standard_icc<T>(
     xmp: Option<&[u8]>,
     icc: &[u8],
     intensity_target: Option<f32>,
+    boxes: &[BoxSpec],
 ) -> Result<Vec<u8>, String> {
     unsafe {
         let enc = JxlEncoderCreate(ptr::null());
@@ -71,7 +106,7 @@ fn encode_with_standard_icc<T>(
             }
         }
 
-        let has_boxes = exif.is_some() || xmp.is_some();
+        let has_boxes = exif.is_some() || xmp.is_some() || !boxes.is_empty();
         if has_boxes {
             if JxlEncoderUseContainer(enc, JxlBool::True) != JxlEncoderStatus::Success {
                 return Err("Failed to enable JXL container".into());
@@ -131,6 +166,27 @@ fn encode_with_standard_icc<T>(
                 != JxlEncoderStatus::Success
             {
                 return Err("Failed to add XMP box".into());
+            }
+        }
+        for (fourcc, payload, compress) in boxes {
+            let box_type = JxlBoxType([
+                fourcc[0] as i8,
+                fourcc[1] as i8,
+                fourcc[2] as i8,
+                fourcc[3] as i8,
+            ]);
+            if JxlEncoderAddBox(
+                enc,
+                &box_type,
+                payload.as_ptr(),
+                payload.len(),
+                JxlBool::from(*compress),
+            ) != JxlEncoderStatus::Success
+            {
+                return Err(format!(
+                    "Failed to add custom box '{}'",
+                    String::from_utf8_lossy(fourcc)
+                ));
             }
         }
 
@@ -225,6 +281,7 @@ macro_rules! impl_encode_internal {
             xmp: Option<&[u8]>,
             icc: Option<&[u8]>,
             intensity_target: Option<f32>,
+            boxes: &[BoxSpec],
         ) -> Result<Vec<u8>, String> {
             let expected_len = checked_expected_len(width, height, num_channels)?;
             if data.len() != expected_len {
@@ -256,6 +313,7 @@ macro_rules! impl_encode_internal {
                     xmp,
                     i,
                     intensity_target,
+                    boxes,
                 );
             }
 
@@ -306,6 +364,13 @@ macro_rules! impl_encode_internal {
             if let Some(i) = icc {
                 encoder.add_metadata(&JxlMetadata::Custom(*b"prof", i), false);
             }
+            for (fourcc, payload, compress) in boxes {
+                if fourcc == b"jumb" {
+                    encoder.add_metadata(&JxlMetadata::Jumb(payload), *compress);
+                } else {
+                    encoder.add_metadata(&JxlMetadata::Custom(*fourcc, payload), *compress);
+                }
+            }
 
             let frame = EncoderFrame::new(data).num_channels(num_channels);
             encoder
@@ -323,7 +388,7 @@ impl_encode_internal!(encode_internal_f32, f32, ColorEncoding::LinearSrgbLuma, J
 ///
 /// The GIL is released during encoding for concurrency.
 #[pyfunction]
-#[pyo3(signature = (data, width, height, *, lossless = false, quality = 1.0, speed = EncoderSpeed::Squirrel, num_channels = 4, exif = None, xmp = None, icc = None, intensity_target = None))]
+#[pyo3(signature = (data, width, height, *, lossless = false, quality = 1.0, speed = EncoderSpeed::Squirrel, num_channels = 4, exif = None, xmp = None, icc = None, intensity_target = None, boxes = None))]
 pub fn encode<'py>(
     py: Python<'py>,
     data: &[u8],
@@ -337,7 +402,9 @@ pub fn encode<'py>(
     xmp: Option<&[u8]>,
     icc: Option<&[u8]>,
     intensity_target: Option<f32>,
+    boxes: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
+    let parsed_boxes = parse_boxes_arg(boxes)?;
     let jxl = py
         .detach(|| {
             encode_internal_u8(
@@ -352,6 +419,7 @@ pub fn encode<'py>(
                 xmp,
                 icc,
                 intensity_target,
+                &parsed_boxes,
             )
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -364,7 +432,7 @@ pub fn encode<'py>(
 /// Array must be C-contiguous.
 /// The GIL is released during encoding.
 #[pyfunction]
-#[pyo3(signature = (array, *, lossless = false, quality = 1.0, speed = EncoderSpeed::Squirrel, exif = None, xmp = None, icc = None, intensity_target = None))]
+#[pyo3(signature = (array, *, lossless = false, quality = 1.0, speed = EncoderSpeed::Squirrel, exif = None, xmp = None, icc = None, intensity_target = None, boxes = None))]
 pub fn encode_from_numpy<'py>(
     py: Python<'py>,
     array: &Bound<'py, PyAny>,
@@ -375,7 +443,9 @@ pub fn encode_from_numpy<'py>(
     xmp: Option<&[u8]>,
     icc: Option<&[u8]>,
     intensity_target: Option<f32>,
+    boxes: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
+    let parsed_boxes = parse_boxes_arg(boxes)?;
     if let Ok(arr_u8) = array.extract::<PyReadonlyArrayDyn<'py, u8>>() {
         encode_typed_array(py, arr_u8, |data, w, h, c| {
             encode_internal_u8(
@@ -390,6 +460,7 @@ pub fn encode_from_numpy<'py>(
                 xmp,
                 icc,
                 intensity_target,
+                &parsed_boxes,
             )
         })
     } else if let Ok(arr_u16) = array.extract::<PyReadonlyArrayDyn<'py, u16>>() {
@@ -406,6 +477,7 @@ pub fn encode_from_numpy<'py>(
                 xmp,
                 icc,
                 intensity_target,
+                &parsed_boxes,
             )
         })
     } else if let Ok(arr_f32) = array.extract::<PyReadonlyArrayDyn<'py, f32>>() {
@@ -422,6 +494,7 @@ pub fn encode_from_numpy<'py>(
                 xmp,
                 icc,
                 intensity_target,
+                &parsed_boxes,
             )
         })
     } else {

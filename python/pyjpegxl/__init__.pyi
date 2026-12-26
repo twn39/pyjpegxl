@@ -31,6 +31,22 @@ class Metadata:
     xmp: bytes | None
     icc: bytes | None
     icc_profile: bytes | None
+    boxes: list[tuple[str, bytes]]
+
+BoxSpec = tuple[str, bytes] | tuple[str, bytes, bool]
+
+def pack_jumbf(
+    label: str,
+    data: str | bytes | bytearray | memoryview | dict[str, Any] | list[Any],
+    *,
+    media_type: str | None = None,
+) -> tuple[str, bytes]:
+    """Pack a string, JSON value, or binary blob into a standard JUMBF ('jumb') box tuple."""
+    ...
+
+def unpack_jumbf(box_data: bytes) -> tuple[str, Any, str]:
+    """Unpack a standard JUMBF ('jumb') box payload into (label, value, content_type)."""
+    ...
 
 class EncoderSpeed(IntEnum):
     """Encoder speed presets (fastest → slowest)."""
@@ -119,6 +135,7 @@ def encode(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> bytes:
     """Encode raw pixel bytes → JXL bytes."""
     ...
@@ -156,6 +173,7 @@ def encode_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> bytes:
     """Encode ndarray (H,W) or (H,W,C) (uint8, uint16, float32) → JXL bytes."""
     ...
@@ -197,6 +215,7 @@ def write(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> int:
     """Encode raw pixel bytes and write to a JXL file. Returns bytes written."""
     ...
@@ -212,6 +231,7 @@ def write_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> int:
     """Encode ndarray and write to a JXL file. Returns bytes written."""
     ...
@@ -330,6 +350,7 @@ async def async_encode(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> bytes: ...
 async def async_decode_to_numpy(
     data: bytes,
@@ -346,6 +367,7 @@ async def async_encode_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> bytes: ...
 async def async_read(path: str | os.PathLike, *, dtype: str | None = None) -> tuple[Metadata, bytes]: ...
 async def async_read_to_numpy(
@@ -371,6 +393,7 @@ async def async_write(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> int: ...
 async def async_write_from_numpy(
     path: str | os.PathLike,
@@ -383,6 +406,7 @@ async def async_write_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[BoxSpec] | None = None,
 ) -> int: ...
 
 # ===========================================================================

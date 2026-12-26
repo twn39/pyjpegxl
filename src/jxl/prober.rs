@@ -1,5 +1,5 @@
 use crate::common::guards::DecoderGuard;
-use crate::jxl::boxes::{read_decoder_icc, BoxCollector};
+use crate::jxl::boxes::{is_system_box, read_decoder_icc, BoxCollector, MAX_BOX_BYTES};
 use crate::jxl::types::Metadata;
 use jpegxl_sys::common::types::JxlBool;
 use jpegxl_sys::decode::{
@@ -90,17 +90,13 @@ pub fn probe_internal(data: &[u8]) -> Result<Metadata, String> {
                 | JxlDecoderStatus::NeedMoreInput => break,
                 _ => {}
             }
-
-            if width > 0 && boxes.has_all_metadata() {
-                break;
-            }
         }
 
         if width == 0 || height == 0 {
             return Err("Invalid or unreadable JPEG XL data".into());
         }
 
-        let (exif, xmp, final_icc) = boxes.take_metadata(decoder_icc);
+        let (exif, xmp, final_icc, custom_boxes) = boxes.take_metadata(decoder_icc);
 
         Ok(Metadata {
             width,
@@ -114,6 +110,7 @@ pub fn probe_internal(data: &[u8]) -> Result<Metadata, String> {
             intensity_target,
             min_nits,
             orientation,
+            boxes: custom_boxes,
         })
     }
 }
@@ -220,6 +217,7 @@ fn probe_bare_codestream_stream(file: &mut File) -> Result<Metadata, String> {
             intensity_target,
             min_nits,
             orientation,
+            boxes: Vec::new(),
         })
     }
 }
@@ -256,16 +254,14 @@ fn read_box_header(file: &mut File, pos: u64, file_len: u64) -> Option<([u8; 4],
 fn probe_container_with_seek(file: &mut File, file_len: u64) -> Result<Option<Metadata>, String> {
     let mut pos = 0u64;
     let mut codestream_prefix = Vec::new();
-    let mut exif = None;
-    let mut xmp = None;
-    let mut icc_box = None;
-    let mut brob_boxes: Vec<Vec<u8>> = Vec::new();
+    let mut metadata_raw_boxes: Vec<Vec<u8>> = Vec::new();
 
     while pos < file_len {
         let Some((box_type, payload_start, next_pos)) = read_box_header(file, pos, file_len) else {
             return Ok(None);
         };
         let payload_len = next_pos.saturating_sub(payload_start);
+        let raw_box_len = next_pos.saturating_sub(pos);
 
         match &box_type {
             b"jxlc" => {
@@ -291,37 +287,31 @@ fn probe_container_with_seek(file: &mut File, file_len: u64) -> Result<Option<Me
                         .map_err(|e| format!("Failed to read JXL partial codestream: {e}"))?;
                 }
             }
-            b"Exif" | b"xml " | b"prof" => {
-                if payload_len <= 64 * 1024 * 1024 {
-                    let mut payload = vec![0u8; payload_len as usize];
-                    file.seek(SeekFrom::Start(payload_start))
-                        .map_err(|e| format!("Failed to seek JXL metadata box: {e}"))?;
-                    file.read_exact(&mut payload)
-                        .map_err(|e| format!("Failed to read JXL metadata box: {e}"))?;
-                    match &box_type {
-                        b"Exif" => exif = Some(payload),
-                        b"xml " => xmp = Some(payload),
-                        b"prof" => icc_box = Some(payload),
-                        _ => {}
-                    }
-                }
-            }
             b"brob" => {
-                let raw_box_len = next_pos.saturating_sub(pos);
-                if payload_len >= 4 && raw_box_len <= 64 * 1024 * 1024 {
+                if payload_len >= 4 && raw_box_len <= MAX_BOX_BYTES {
                     let mut inner_type = [0u8; 4];
                     file.seek(SeekFrom::Start(payload_start))
                         .map_err(|e| format!("Failed to seek brob box: {e}"))?;
                     file.read_exact(&mut inner_type)
                         .map_err(|e| format!("Failed to read brob inner type: {e}"))?;
-                    if matches!(&inner_type, b"Exif" | b"xml " | b"prof") {
+                    if !is_system_box(&inner_type) {
                         let mut raw_box = vec![0u8; raw_box_len as usize];
                         file.seek(SeekFrom::Start(pos))
                             .map_err(|e| format!("Failed to seek brob box: {e}"))?;
                         file.read_exact(&mut raw_box)
                             .map_err(|e| format!("Failed to read brob box: {e}"))?;
-                        brob_boxes.push(raw_box);
+                        metadata_raw_boxes.push(raw_box);
                     }
+                }
+            }
+            other if !is_system_box(other) => {
+                if raw_box_len <= MAX_BOX_BYTES {
+                    let mut raw_box = vec![0u8; raw_box_len as usize];
+                    file.seek(SeekFrom::Start(pos))
+                        .map_err(|e| format!("Failed to seek JXL metadata box: {e}"))?;
+                    file.read_exact(&mut raw_box)
+                        .map_err(|e| format!("Failed to read JXL metadata box: {e}"))?;
+                    metadata_raw_boxes.push(raw_box);
                 }
             }
             _ => {}
@@ -337,42 +327,32 @@ fn probe_container_with_seek(file: &mut File, file_len: u64) -> Result<Option<Me
         return Ok(None);
     }
 
-    let mut meta = if brob_boxes.is_empty() {
-        match probe_internal(&codestream_prefix) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
-        }
-    } else {
-        // Synthesize a minimal ISOBMFF container so libjxl decompresses brob boxes cleanly.
-        let mut synthetic = Vec::with_capacity(64 + codestream_prefix.len() + 65536);
-        synthetic.extend_from_slice(JXL_CONTAINER_SIG);
-        let ftyp_body = b"jxl \x00\x00\x00\x00jxl ";
-        synthetic.extend_from_slice(&((8 + ftyp_body.len()) as u32).to_be_bytes());
-        synthetic.extend_from_slice(b"ftyp");
-        synthetic.extend_from_slice(ftyp_body);
-        synthetic.extend_from_slice(&((8 + codestream_prefix.len()) as u32).to_be_bytes());
-        synthetic.extend_from_slice(b"jxlc");
-        synthetic.extend_from_slice(&codestream_prefix);
-        for raw_box in brob_boxes {
-            synthetic.extend_from_slice(&raw_box);
-        }
-        match probe_internal(&synthetic) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
-        }
-    };
-
-    if exif.is_some() {
-        meta.exif = exif;
-    }
-    if xmp.is_some() {
-        meta.xmp = xmp;
-    }
-    if icc_box.is_some() {
-        meta.icc = icc_box;
+    if metadata_raw_boxes.is_empty() {
+        return match probe_internal(&codestream_prefix) {
+            Ok(m) => Ok(Some(m)),
+            Err(_) => Ok(None),
+        };
     }
 
-    Ok(Some(meta))
+    // Reassemble only container header + codestream prefix + metadata boxes in original order.
+    let extra_bytes: usize = metadata_raw_boxes.iter().map(Vec::len).sum();
+    let mut synthetic = Vec::with_capacity(64 + codestream_prefix.len() + extra_bytes);
+    synthetic.extend_from_slice(JXL_CONTAINER_SIG);
+    let ftyp_body = b"jxl \x00\x00\x00\x00jxl ";
+    synthetic.extend_from_slice(&((8 + ftyp_body.len()) as u32).to_be_bytes());
+    synthetic.extend_from_slice(b"ftyp");
+    synthetic.extend_from_slice(ftyp_body);
+    synthetic.extend_from_slice(&((8 + codestream_prefix.len()) as u32).to_be_bytes());
+    synthetic.extend_from_slice(b"jxlc");
+    synthetic.extend_from_slice(&codestream_prefix);
+    for raw_box in metadata_raw_boxes {
+        synthetic.extend_from_slice(&raw_box);
+    }
+
+    match probe_internal(&synthetic) {
+        Ok(m) => Ok(Some(m)),
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn probe_file_internal(path: &Path) -> Result<Metadata, String> {

@@ -51,6 +51,10 @@ from pyjpegxl._jpeg_io import (
     jpeg_write,
     jpeg_write_from_numpy,
 )
+from pyjpegxl._jumbf import (
+    pack_jumbf,
+    unpack_jumbf,
+)
 from pyjpegxl._pyjpegxl import (
     EncoderSpeed,
     # JPEG types
@@ -114,6 +118,9 @@ __all__ = [
     "sniff_stream",
     "sniff_source",
     "PrefixedStream",
+    # Standard JUMBF metadata helpers
+    "pack_jumbf",
+    "unpack_jumbf",
     # Ecosystem bridges
     "to_pil",
     "from_pil",

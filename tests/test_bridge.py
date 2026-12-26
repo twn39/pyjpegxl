@@ -869,3 +869,161 @@ class TestArchitectureHardening:
                 )
             ]
             assert stub_funcs[name] == runtime_params, f"Stub drift for {name}: {stub_funcs[name]} vs {runtime_params}"
+
+
+class TestCustomMetadataAndJUMBF:
+    def test_jumbf_strings_json_and_binary_blobs_roundtrip(self, tmp_path, sample_rgb_image):
+        embedding = np.linspace(-1.0, 1.0, 128, dtype=np.float32).tobytes()
+        workflow = {"sampler": "euler", "steps": 30, "tags": ["hdr", "landscape"]}
+        boxes = [
+            pyjpegxl.pack_jumbf("caption", "Sunset over Mt. Fuji — 富士山"),
+            pyjpegxl.pack_jumbf("workflow", workflow),
+            pyjpegxl.pack_jumbf("embedding", embedding),
+            ("cust", b"raw-uncompressed-payload"),
+            ("cmpr", b"highly compressible " * 200, True),
+        ]
+
+        jxl = pyjpegxl.encode_from_numpy(
+            sample_rgb_image,
+            lossless=True,
+            speed=pyjpegxl.EncoderSpeed.Lightning,
+            boxes=boxes,
+        )
+
+        # Verify decode and probe both return identical ordered boxes
+        meta_dec, arr = pyjpegxl.decode_to_numpy(jxl)
+        meta_probe = pyjpegxl.probe(jxl)
+        assert np.array_equal(arr, sample_rgb_image)
+        assert meta_dec.boxes == meta_probe.boxes
+        assert [tag for tag, _ in meta_dec.boxes] == ["jumb", "jumb", "jumb", "cust", "cmpr"]
+
+        # Unpack all three JUMBF superboxes
+        l1, v1, ct1 = pyjpegxl.unpack_jumbf(meta_dec.boxes[0][1])
+        assert (l1, v1, ct1) == ("caption", "Sunset over Mt. Fuji — 富士山", "text/plain; charset=utf-8")
+
+        l2, v2, ct2 = pyjpegxl.unpack_jumbf(meta_dec.boxes[1][1])
+        assert (l2, v2, ct2) == ("workflow", workflow, "application/json")
+
+        l3, v3, ct3 = pyjpegxl.unpack_jumbf(meta_dec.boxes[2][1])
+        assert (l3, v3, ct3) == ("embedding", embedding, "application/octet-stream")
+
+        assert meta_dec.boxes[3][1] == b"raw-uncompressed-payload"
+        assert meta_dec.boxes[4][1] == b"highly compressible " * 200
+
+        # Also verify standard ICC path + boxes together + imwrite + Pillow roundtrip
+        from PIL import ImageCms
+
+        srgb_icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        out_path = tmp_path / "with_boxes.jxl"
+        imwrite(out_path, sample_rgb_image, lossless=True, icc=srgb_icc, boxes=boxes[:2])
+        m_file = probe_image(out_path)
+        assert m_file.icc == srgb_icc
+        assert len(m_file.boxes) == 2
+
+        pyjpegxl.pillow.register()
+        pil_img = to_pil(sample_rgb_image, metadata=m_file)
+        assert pil_img.info["jxl_boxes"] == m_file.boxes
+        pil_out = tmp_path / "pil_boxes.jxl"
+        pil_img.save(pil_out, "JXL", lossless=True)
+        with Image.open(pil_out) as reopened:
+            assert reopened.info["jxl_boxes"] == m_file.boxes
+            _, pil_meta = from_pil(reopened)
+            assert pil_meta["boxes"] == m_file.boxes
+
+    def test_large_file_seek_probe_preserves_custom_and_brob_boxes(self, tmp_path):
+        rng = np.random.default_rng(123)
+        large_img = rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
+        boxes = [
+            pyjpegxl.pack_jumbf("origin", "https://example.org/photo"),
+            ("meta", b'{"cls":"cat"}' * 50, True),
+        ]
+        path = tmp_path / "large_custom.jxl"
+        pyjpegxl.write_from_numpy(
+            path,
+            large_img,
+            lossless=True,
+            speed=pyjpegxl.EncoderSpeed.Lightning,
+            boxes=boxes,
+        )
+        assert path.stat().st_size > 128 * 1024
+        meta = pyjpegxl.probe_file(path)
+        assert [tag for tag, _ in meta.boxes] == ["jumb", "meta"]
+        assert pyjpegxl.unpack_jumbf(meta.boxes[0][1]) == (
+            "origin",
+            "https://example.org/photo",
+            "text/plain; charset=utf-8",
+        )
+        assert meta.boxes[1][1] == b'{"cls":"cat"}' * 50
+
+    def test_custom_box_validation_fail_fast(self, sample_rgb_image):
+        for bad_tag in (
+            "jxlc",
+            "JXL ",
+            "ftyp",
+            "brob",
+            "jbrd",
+            "jhgm",
+            "Exif",
+            "xml ",
+            "prof",
+            "abc",
+            "abcde",
+            "ab\x00d",
+        ):
+            with pytest.raises(ValueError):
+                pyjpegxl.encode_from_numpy(sample_rgb_image, boxes=[(bad_tag, b"123")])
+
+        with pytest.raises(TypeError):
+            pyjpegxl.encode_from_numpy(sample_rgb_image, boxes=["not_a_tuple"])
+        with pytest.raises(ValueError):
+            pyjpegxl.encode_from_numpy(sample_rgb_image, boxes=[("cust",)])
+
+    def test_jumbf_edge_cases_and_unknown_uuid_passthrough(self):
+        # Unknown UUID (e.g. C2PA manifest store) unpacks label + raw trailing bytes cleanly
+        custom_uuid = bytes.fromhex("6332706100110010800000AA00389B71")  # c2pa
+        jumd_payload = custom_uuid + b"\x03c2pa\x00"
+        jumd_box = struct.pack(">I4s", 8 + len(jumd_payload), b"jumd") + jumd_payload
+        inner_box = struct.pack(">I4s", 12, b"cbor") + b"DATA"
+        label, raw, uuid_hex = pyjpegxl.unpack_jumbf(jumd_box + inner_box)
+        assert label == "c2pa"
+        assert raw == inner_box
+        assert uuid_hex == custom_uuid.hex()
+
+        # Unlabeled jumd (toggles=0x00)
+        unlabeled_jumd = struct.pack(">I4s", 8 + 17, b"jumd") + custom_uuid + b"\x00"
+        l_empty, _, _ = pyjpegxl.unpack_jumbf(unlabeled_jumd + inner_box)
+        assert l_empty == ""
+
+        # Open-ended size==0 and extended size==1 sub-box parsing
+        eof_json = struct.pack(">I4s", 0, b"json") + b'{"ok":true}'
+        json_jumd_payload = bytes.fromhex("6A736F6E00110010800000AA00389B71") + b"\x03k\x00"
+        ext_jumd = struct.pack(">I4sQ", 1, b"jumd", 16 + len(json_jumd_payload)) + json_jumd_payload
+        assert pyjpegxl.unpack_jumbf(ext_jumd + eof_json) == ("k", {"ok": True}, "application/json")
+
+        # Label and type validation
+        with pytest.raises(ValueError):
+            pyjpegxl.pack_jumbf("", "x")
+        with pytest.raises(ValueError):
+            pyjpegxl.pack_jumbf("bad/label", "x")
+        with pytest.raises(TypeError):
+            pyjpegxl.pack_jumbf("badtype", 12345)  # type: ignore[arg-type]
+
+        # Malformed unpack inputs
+        with pytest.raises(ValueError, match="missing leading 'jumd'"):
+            pyjpegxl.unpack_jumbf(b"")
+        with pytest.raises(ValueError, match="shorter than 17"):
+            pyjpegxl.unpack_jumbf(struct.pack(">I4s", 12, b"jumd") + b"1234")
+        with pytest.raises(ValueError, match="unterminated"):
+            pyjpegxl.unpack_jumbf(struct.pack(">I4s", 8 + 18, b"jumd") + custom_uuid + b"\x02X")
+        with pytest.raises(ValueError, match="missing 'json'"):
+            pyjpegxl.unpack_jumbf(ext_jumd)
+        emb_jumd_payload = bytes.fromhex("40CB0C32BB8A489DA70B2AD6F47F4369") + b"\x03b\x00"
+        emb_jumd = struct.pack(">I4s", 8 + len(emb_jumd_payload), b"jumd") + emb_jumd_payload
+        with pytest.raises(ValueError, match="missing 'bidb'"):
+            pyjpegxl.unpack_jumbf(emb_jumd)
+        with pytest.raises(ValueError, match="Invalid JUMBF sub-box length"):
+            pyjpegxl.unpack_jumbf(struct.pack(">I4s", 4, b"jumd"))
+        with pytest.raises(ValueError, match="Truncated extended-size"):
+            pyjpegxl.unpack_jumbf(struct.pack(">I4s", 1, b"jumd") + b"1234")
+        with pytest.raises(ValueError, match="Invalid extended-size"):
+            pyjpegxl.unpack_jumbf(struct.pack(">I4sQ", 1, b"jumd", 8))

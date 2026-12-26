@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from pyjpegxl._io import (
@@ -85,6 +86,7 @@ async def async_encode(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> bytes:
     """Async encode pixel bytes → JXL bytes."""
     return await asyncio.to_thread(
@@ -100,6 +102,7 @@ async def async_encode(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
 
 
@@ -118,6 +121,7 @@ async def async_encode_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> bytes:
     """Async encode numpy.ndarray → JXL bytes."""
     return await asyncio.to_thread(
@@ -130,6 +134,7 @@ async def async_encode_from_numpy(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
 
 
@@ -172,6 +177,7 @@ async def async_write(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> int:
     """Async encode pixel bytes and write to a JXL file."""
     return await asyncio.to_thread(
@@ -188,6 +194,7 @@ async def async_write(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
 
 
@@ -202,6 +209,7 @@ async def async_write_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> int:
     """Async encode numpy.ndarray and write to a JXL file."""
     return await asyncio.to_thread(
@@ -215,6 +223,7 @@ async def async_write_from_numpy(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
 
 

@@ -99,6 +99,9 @@ def to_pil(
         xmp = getattr(metadata, "xmp", None)
         if xmp:
             pil_img.info["xmp"] = xmp
+        boxes = getattr(metadata, "boxes", None)
+        if boxes:
+            pil_img.info["jxl_boxes"] = boxes
 
     return pil_img
 
@@ -118,6 +121,7 @@ def from_pil(image: Any) -> tuple[np.ndarray, dict[str, Any]]:
         "icc": image.info.get("icc_profile"),
         "exif": image.info.get("exif"),
         "xmp": image.info.get("xmp"),
+        "boxes": image.info.get("jxl_boxes"),
     }
     return arr, meta
 
@@ -159,6 +163,7 @@ def _save(im: Any, fp: Any, filename: str | None = None) -> None:
     xmp = params.get("xmp", meta.get("xmp"))
     icc = params.get("icc_profile", meta.get("icc"))
     intensity_target = params.get("intensity_target")
+    boxes = params.get("boxes", meta.get("boxes"))
 
     encoded = encode_from_numpy(
         arr,
@@ -169,6 +174,7 @@ def _save(im: Any, fp: Any, filename: str | None = None) -> None:
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
     fp.write(encoded)
 
@@ -207,6 +213,8 @@ def register() -> None:
                 self.info["exif"] = meta.exif
             if meta.xmp:
                 self.info["xmp"] = meta.xmp
+            if meta.boxes:
+                self.info["jxl_boxes"] = meta.boxes
 
             # Defer full pixel decoding until load() is invoked.
             self._raw_data: bytes | None = raw_data

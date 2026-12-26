@@ -109,6 +109,7 @@ def imwrite(
             xmp=kwargs.get("xmp"),
             icc=kwargs.get("icc"),
             intensity_target=kwargs.get("intensity_target"),
+            boxes=kwargs.get("boxes"),
         )
     elif fmt in ("jpeg", "jpg"):
         jpeg_quality = int(quality) if quality is not None else 95

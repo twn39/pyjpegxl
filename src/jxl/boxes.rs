@@ -5,10 +5,45 @@ use jpegxl_sys::decode::{
     JxlDecoderSetBoxBuffer, JxlDecoderStatus,
 };
 
+pub const MAX_BOX_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn is_system_box(box_type: &[u8; 4]) -> bool {
+    matches!(
+        box_type,
+        b"JXL "
+            | b"ftyp"
+            | b"jxlc"
+            | b"jxlp"
+            | b"jxll"
+            | b"jxli"
+            | b"jbrd"
+            | b"jhgm"
+            | b"brob"
+    ) || box_type.starts_with(b"jxl")
+        || box_type.starts_with(b"JXL")
+}
+
+pub fn validate_custom_box_type(box_type: &str) -> Result<[u8; 4], String> {
+    let bytes = box_type.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        return Err(format!(
+            "Invalid JXL box type '{box_type}': must be exactly 4 printable ASCII characters"
+        ));
+    }
+    let fourcc = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if is_system_box(&fourcc) || matches!(&fourcc, b"Exif" | b"xml " | b"prof") {
+        return Err(format!(
+            "Reserved JXL box type '{box_type}': use dedicated parameters for Exif/XMP/ICC and avoid system FourCCs"
+        ));
+    }
+    Ok(fourcc)
+}
+
 pub struct BoxCollector {
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
     pub icc_box: Option<Vec<u8>>,
+    pub custom_boxes: Vec<(String, Vec<u8>)>,
     current_type: [u8; 4],
     buf: Vec<u8>,
     offset: usize,
@@ -27,6 +62,7 @@ impl BoxCollector {
             exif: None,
             xmp: None,
             icc_box: None,
+            custom_boxes: Vec::new(),
             current_type: [0u8; 4],
             buf: Vec::new(),
             offset: 0,
@@ -45,14 +81,14 @@ impl BoxCollector {
             box_type.0[2] as u8,
             box_type.0[3] as u8,
         ];
-        if !matches!(&self.current_type, b"Exif" | b"xml " | b"prof") {
+        if is_system_box(&self.current_type) {
             return;
         }
 
         let mut size = 0u64;
         let initial_size = if JxlDecoderGetBoxSizeRaw(dec, &mut size) == JxlDecoderStatus::Success
             && size > 0
-            && size <= 64 * 1024 * 1024
+            && size <= MAX_BOX_BYTES
         {
             size as usize
         } else {
@@ -97,24 +133,29 @@ impl BoxCollector {
             b"Exif" => self.exif = Some(payload),
             b"xml " => self.xmp = Some(payload),
             b"prof" => self.icc_box = Some(payload),
-            _ => {}
+            other => {
+                let tag = String::from_utf8_lossy(other).into_owned();
+                self.custom_boxes.push((tag, payload));
+            }
         }
         self.offset = 0;
         self.active = false;
     }
 
-    pub fn has_all_metadata(&self) -> bool {
-        self.exif.is_some() && self.xmp.is_some() && self.icc_box.is_some()
-    }
-
     pub fn take_metadata(
         &mut self,
         decoder_icc: Option<Vec<u8>>,
-    ) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
+    ) -> (
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Vec<(String, Vec<u8>)>,
+    ) {
         (
             self.exif.take(),
             self.xmp.take(),
             self.icc_box.take().or(decoder_icc),
+            std::mem::take(&mut self.custom_boxes),
         )
     }
 }

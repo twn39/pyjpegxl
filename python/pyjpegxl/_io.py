@@ -7,6 +7,7 @@ that handle file I/O so users don't have to.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -98,6 +99,7 @@ def write(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> int:
     """Encode raw pixel data and write it to a JXL file.
 
@@ -114,6 +116,7 @@ def write(
         xmp: Optional raw XMP metadata bytes.
         icc: Optional raw ICC color profile bytes.
         intensity_target: Optional HDR peak brightness in nits (cd/m²).
+        boxes: Optional sequence of custom ISOBMFF/JUMBF box tuples ``(fourcc, data[, compress])``.
 
     Returns:
         Number of bytes written.
@@ -130,6 +133,7 @@ def write(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
     out = os.fspath(path)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
@@ -148,6 +152,7 @@ def write_from_numpy(
     xmp: bytes | None = None,
     icc: bytes | None = None,
     intensity_target: float | None = None,
+    boxes: Sequence[tuple[str, bytes] | tuple[str, bytes, bool]] | None = None,
 ) -> int:
     """Encode a NumPy array and write it to a JXL file.
 
@@ -164,6 +169,7 @@ def write_from_numpy(
         xmp: Optional raw XMP metadata bytes.
         icc: Optional raw ICC color profile bytes.
         intensity_target: Optional HDR peak brightness in nits (cd/m²).
+        boxes: Optional sequence of custom ISOBMFF/JUMBF box tuples ``(fourcc, data[, compress])``.
 
     Returns:
         Number of bytes written.
@@ -180,6 +186,7 @@ def write_from_numpy(
         xmp=xmp,
         icc=icc,
         intensity_target=intensity_target,
+        boxes=boxes,
     )
     out = os.fspath(path)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
