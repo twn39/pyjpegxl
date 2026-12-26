@@ -127,13 +127,34 @@ def _accept(prefix: bytes) -> bool:
     return sniff_bytes(prefix[:16]) == "jxl"
 
 
+_EFFORT_TO_SPEED = {
+    1: EncoderSpeed.Lightning,
+    2: EncoderSpeed.Thunder,
+    3: EncoderSpeed.Falcon,
+    4: EncoderSpeed.Cheetah,
+    5: EncoderSpeed.Hare,
+    6: EncoderSpeed.Wombat,
+    7: EncoderSpeed.Squirrel,
+    8: EncoderSpeed.Kitten,
+    9: EncoderSpeed.Tortoise,
+}
+
+
 def _save(im: Any, fp: Any, filename: str | None = None) -> None:
     """Pillow save driver for JXL format."""
     arr, meta = from_pil(im)
     params = getattr(im, "encoderinfo", {})
     quality = params.get("quality", 1.0)
     lossless = params.get("lossless", False)
-    speed = params.get("speed", EncoderSpeed.Squirrel)
+    if "speed" in params:
+        speed = params["speed"]
+    elif "effort" in params:
+        effort = int(params["effort"])
+        if effort not in _EFFORT_TO_SPEED:
+            raise ValueError(f"Unsupported JXL effort: {effort}. Expected integer in 1..9")
+        speed = _EFFORT_TO_SPEED[effort]
+    else:
+        speed = EncoderSpeed.Squirrel
     exif = params.get("exif", meta.get("exif"))
     xmp = params.get("xmp", meta.get("xmp"))
     icc = params.get("icc_profile", meta.get("icc"))

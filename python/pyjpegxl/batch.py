@@ -84,13 +84,24 @@ def transcode_batch(
     ext = ".jxl" if fmt == "jxl" else ".jpg"
     out_dir_path = os.fspath(output_dir)
     os.makedirs(out_dir_path, exist_ok=True)
-    workers = _bounded_workers(max_workers)
-    single_inner = workers > 1
 
-    def _transcode_one(src: str | os.PathLike) -> str:
+    pairs: list[tuple[str, str]] = []
+    seen_dst: set[str] = set()
+    for src in sources:
         src_path = os.fspath(src)
         base_name = os.path.splitext(os.path.basename(src_path))[0]
         dst_path = os.path.join(out_dir_path, base_name + ext)
+        norm_dst = os.path.normcase(os.path.abspath(dst_path))
+        if norm_dst in seen_dst:
+            raise ValueError(f"Duplicate output filename detected in transcode_batch: '{os.path.basename(dst_path)}'")
+        seen_dst.add(norm_dst)
+        pairs.append((src_path, dst_path))
+
+    workers = _bounded_workers(max_workers)
+    single_inner = workers > 1
+
+    def _transcode_one(pair: tuple[str, str]) -> str:
+        src_path, dst_path = pair
         prev = _set_local_num_threads(1) if single_inner else None
         try:
             if fmt == "jxl":
@@ -103,4 +114,4 @@ def transcode_batch(
         return dst_path
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        return list(executor.map(_transcode_one, sources))
+        return list(executor.map(_transcode_one, pairs))

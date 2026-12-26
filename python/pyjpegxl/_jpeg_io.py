@@ -12,12 +12,12 @@ import numpy as np
 
 from pyjpegxl._pyjpegxl import (
     JpegInfo,
+    _jpeg_probe_file,
     jpeg_decode,
     jpeg_decode_into,
     jpeg_decode_to_numpy,
     jpeg_encode,
     jpeg_encode_from_numpy,
-    jpeg_probe,
 )
 
 
@@ -32,8 +32,7 @@ def jpeg_probe_file(path: str | os.PathLike) -> JpegInfo:
     Returns:
         JpegInfo containing width, height, channels, EXIF and ICC profile.
     """
-    with open(path, "rb") as f:
-        return jpeg_probe(f.read())
+    return _jpeg_probe_file(os.fspath(path))
 
 
 def jpeg_read(path: str | os.PathLike, *, channels: int | None = None) -> tuple[JpegInfo, bytes]:

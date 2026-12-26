@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import io
 import os
+import pathlib
 import struct
 import sys
 import unittest.mock
@@ -683,3 +685,187 @@ class TestArchitectureHardening:
                     assert ap.default is not inspect.Parameter.empty, f"Missing default for {async_name}.{ap.name}"
                 else:
                     assert ap.default == sp.default, f"Default drift for {async_name}.{ap.name}"
+
+    def test_standard_icc_profile_codestream_embedding(self, sample_rgb_image):
+        from PIL import ImageCms
+
+        srgb_icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        assert len(srgb_icc) >= 128 and srgb_icc[36:40] == b"acsp"
+
+        exif_bytes = b"\x00\x00\x00\x00MM\x00*STD_ICC_EXIF"
+        xmp_bytes = b"<x:xmpmeta>std_icc</x:xmpmeta>"
+        jxl = pyjpegxl.encode_from_numpy(
+            sample_rgb_image,
+            lossless=True,
+            speed=pyjpegxl.EncoderSpeed.Lightning,
+            icc=srgb_icc,
+            exif=exif_bytes,
+            xmp=xmp_bytes,
+        )
+        assert b"prof" not in jxl
+        meta = pyjpegxl.probe(jxl)
+        assert meta.icc == srgb_icc
+        assert meta.exif == exif_bytes
+        assert meta.xmp == xmp_bytes
+        assert meta.orientation == 1
+
+        meta_dec, arr = pyjpegxl.decode_to_numpy(jxl)
+        assert meta_dec.icc == srgb_icc
+        assert np.array_equal(arr, sample_rgb_image)
+
+    def test_large_file_safe_probing_paths(self, tmp_path):
+        rng = np.random.default_rng(42)
+        large_img = rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
+
+        # 1. Large (>128KB) bare codestream JXL
+        bare_jxl = pyjpegxl.encode_from_numpy(large_img, lossless=True, speed=pyjpegxl.EncoderSpeed.Lightning)
+        assert len(bare_jxl) > 128 * 1024 and bare_jxl.startswith(b"\xff\x0a")
+        bare_path = tmp_path / "large_bare.jxl"
+        bare_path.write_bytes(bare_jxl)
+        m_bare = probe_image(bare_path)
+        assert (m_bare.width, m_bare.height, m_bare.orientation) == (512, 512, 1)
+
+        # 2. Large ISOBMFF JXL container with brob-compressed EXIF & trailing EOF XMP
+        exif_payload = b"\x00\x00\x00\x00MM\x00*LARGE_EXIF"
+        xmp_payload = b"<x:xmpmeta>large_trailing</x:xmpmeta>"
+        container_jxl = pyjpegxl.encode_from_numpy(
+            large_img,
+            lossless=True,
+            speed=pyjpegxl.EncoderSpeed.Lightning,
+            exif=exif_payload,
+            xmp=xmp_payload,
+        )
+        assert len(container_jxl) > 128 * 1024
+        container_path = tmp_path / "large_container.jxl"
+        container_path.write_bytes(container_jxl)
+        m_container = pyjpegxl.probe_file(container_path)
+        assert (m_container.width, m_container.height) == (512, 512)
+        assert m_container.exif == exif_payload
+        assert m_container.xmp == xmp_payload
+
+        # 3. Large (>64KB) JPEG chunked SOS probe
+        jpg_bytes = pyjpegxl.jpeg_encode_from_numpy(large_img, quality=98)
+        assert len(jpg_bytes) > 64 * 1024
+        jpg_path = tmp_path / "large.jpg"
+        jpg_path.write_bytes(jpg_bytes)
+        j_info = probe_image(jpg_path)
+        assert (j_info.width, j_info.height, j_info.num_channels) == (512, 512, 3)
+
+        # 4. Invalid format path & missing file handling
+        bad_path = tmp_path / "bad.bin"
+        bad_path.write_bytes(b"not an image header at all")
+        with pytest.raises(ValueError, match="Unsupported or corrupted image format"):
+            probe_image(bad_path)
+        with pytest.raises(FileNotFoundError):
+            pyjpegxl.probe_file(tmp_path / "missing.jxl")
+        with pytest.raises(FileNotFoundError):
+            pyjpegxl.jpeg_probe_file(tmp_path / "missing.jpg")
+
+    def test_dimension_overflow_rejected(self):
+        # Previously wrapped u32 to 0 and accepted empty bytes
+        with pytest.raises(RuntimeError, match="Data length mismatch"):
+            pyjpegxl.encode(b"", 65536, 65536, num_channels=4)
+        # True 64-bit usize multiplication overflow
+        with pytest.raises(RuntimeError, match="overflow"):
+            pyjpegxl.encode(b"", 0xFFFFFFFF, 0xFFFFFFFF, num_channels=4)
+
+    def test_transcode_batch_duplicate_filename_rejected(self, tmp_path, sample_rgb_image):
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        p_a = dir_a / "same.jpg"
+        p_b = dir_b / "same.jpg"
+        imwrite(p_a, sample_rgb_image)
+        imwrite(p_b, sample_rgb_image)
+
+        with pytest.raises(ValueError, match="Duplicate output filename"):
+            transcode_batch([p_a, p_b], tmp_path / "out", target_format="jxl")
+
+    def test_pillow_effort_alias_and_validation(self, tmp_path, sample_rgb_image):
+        pyjpegxl.pillow.register()
+        pil_img = to_pil(sample_rgb_image)
+        out_path = tmp_path / "effort1.jxl"
+        pil_img.save(out_path, "JXL", effort=1, quality=1.0)
+        assert probe_image(out_path).width == 64
+
+        with pytest.raises(ValueError, match="Unsupported JXL effort"):
+            pil_img.save(tmp_path / "bad_effort.jxl", "JXL", effort=99)
+
+    def test_torch_layout_and_non_cpu_device_guards(self, sample_jxl_bytes):
+        class FakeDevice:
+            def __init__(self, device_type):
+                self.type = device_type
+
+        class FakeTensor:
+            def __init__(self, arr, device_type="cpu", requires_grad=False):
+                self._arr = arr
+                self.device = FakeDevice(device_type)
+                self.is_cuda = device_type == "cuda"
+                self.requires_grad = requires_grad
+
+            @property
+            def ndim(self):
+                return self._arr.ndim
+
+            @property
+            def shape(self):
+                return self._arr.shape
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def permute(self, *dims):
+                return FakeTensor(np.transpose(self._arr, dims))
+
+            def is_contiguous(self):
+                return True
+
+            def contiguous(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+        mock_torch = unittest.mock.MagicMock()
+        with unittest.mock.patch("pyjpegxl.torch._check_torch", return_value=mock_torch):
+            # Explicit layout="hwc" prevents mis-transposing narrow (4, 64, 3) images
+            narrow = np.zeros((4, 64, 3), dtype=np.uint8)
+            assert from_tensor(FakeTensor(narrow), layout="hwc").shape == (4, 64, 3)
+            # Explicit layout="chw" permutes 2-channel LA tensor cleanly
+            la_chw = np.zeros((2, 16, 16), dtype=np.uint8)
+            assert from_tensor(FakeTensor(la_chw), layout="chw").shape == (16, 16, 2)
+            with pytest.raises(ValueError, match="Unsupported layout"):
+                from_tensor(FakeTensor(narrow), layout="nchw")
+
+            # MPS device and requires_grad rejected by decode_into_tensor
+            out = np.zeros((64, 64, 3), dtype=np.uint8)
+            with pytest.raises(ValueError, match="Target tensor must be on CPU"):
+                decode_into_tensor(sample_jxl_bytes, FakeTensor(out, device_type="mps"))
+            with pytest.raises(ValueError, match="must not require gradients"):
+                decode_into_tensor(sample_jxl_bytes, FakeTensor(out, requires_grad=True))
+
+    def test_pyi_stub_signature_parity(self):
+        stub_path = pathlib.Path(pyjpegxl.__file__).with_name("__init__.pyi")
+        tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+        stub_funcs: dict[str, list[str]] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                params = [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]
+                stub_funcs[node.name] = params
+
+        for name in ("encode", "write", "jpeg_decode", "async_encode", "async_write", "from_tensor"):
+            runtime_params = [
+                p.name
+                for p in inspect.signature(getattr(pyjpegxl, name)).parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            ]
+            assert stub_funcs[name] == runtime_params, f"Stub drift for {name}: {stub_funcs[name]} vs {runtime_params}"

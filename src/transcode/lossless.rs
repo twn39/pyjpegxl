@@ -1,5 +1,5 @@
 use crate::common::guards::{DecoderGuard, EncoderGuard};
-use crate::common::runner::get_shared_c_runner;
+use crate::common::runner::{get_shared_c_runner, ActiveCallGuard};
 use jpegxl_sys::common::types::JxlBool;
 use jpegxl_sys::decode::{
     JxlDecoderCloseInput, JxlDecoderCreate, JxlDecoderProcessInput, JxlDecoderReleaseJPEGBuffer,
@@ -20,6 +20,7 @@ use std::ptr;
 /// Uses JxlEncoderStoreJPEGMetadata + JxlEncoderAddJPEGFrame so the original
 /// JPEG can be reconstructed bit-for-bit from the resulting JXL.
 pub fn jpeg_to_jxl_internal(jpeg_data: &[u8]) -> Result<Vec<u8>, String> {
+    let _active_guard = ActiveCallGuard::enter();
     unsafe {
         // Create encoder
         let enc = JxlEncoderCreate(ptr::null());
@@ -90,6 +91,7 @@ pub fn jpeg_to_jxl_internal(jpeg_data: &[u8]) -> Result<Vec<u8>, String> {
 /// Lossless reconstruct: JXL bytes → original JPEG bytes.
 /// Only works for JXL files that were created via lossless JPEG transcoding.
 pub fn jxl_to_jpeg_internal(jxl_data: &[u8]) -> Result<Vec<u8>, String> {
+    let _active_guard = ActiveCallGuard::enter();
     unsafe {
         let dec = JxlDecoderCreate(ptr::null());
         if dec.is_null() {
@@ -115,7 +117,8 @@ pub fn jxl_to_jpeg_internal(jxl_data: &[u8]) -> Result<Vec<u8>, String> {
         }
         JxlDecoderCloseInput(dec);
 
-        let mut jpeg_buf: Vec<u8> = vec![0u8; jxl_data.len() * 2];
+        // Defer buffer allocation until JPEGReconstruction confirms reconstructible data exists.
+        let mut jpeg_buf: Vec<u8> = Vec::new();
         let mut jpeg_buf_offset = 0usize;
         let mut got_jpeg_reconstruction = false;
 
@@ -124,6 +127,10 @@ pub fn jxl_to_jpeg_internal(jxl_data: &[u8]) -> Result<Vec<u8>, String> {
             match status {
                 JxlDecoderStatus::JPEGReconstruction => {
                     got_jpeg_reconstruction = true;
+                    if jpeg_buf.is_empty() {
+                        let initial = jxl_data.len().saturating_mul(2).max(65536);
+                        jpeg_buf.resize(initial, 0u8);
+                    }
                     let buf_ptr = jpeg_buf.as_mut_ptr().add(jpeg_buf_offset);
                     let buf_len = jpeg_buf.len() - jpeg_buf_offset;
                     if JxlDecoderSetJPEGBuffer(dec, buf_ptr, buf_len) != JxlDecoderStatus::Success {

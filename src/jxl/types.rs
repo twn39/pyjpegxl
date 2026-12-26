@@ -16,6 +16,7 @@ pub struct Metadata {
     pub bits_per_sample: u32,
     pub intensity_target: f32,
     pub min_nits: f32,
+    pub orientation: u32,
 }
 
 #[pymethods]
@@ -27,12 +28,13 @@ impl Metadata {
 
     fn __repr__(&self) -> String {
         format!(
-            "Metadata(width={}, height={}, num_color_channels={}, has_alpha={}, bits_per_sample={}, has_exif={}, has_xmp={}, has_icc={}, intensity_target={}, min_nits={})",
+            "Metadata(width={}, height={}, num_color_channels={}, has_alpha={}, bits_per_sample={}, orientation={}, has_exif={}, has_xmp={}, has_icc={}, intensity_target={}, min_nits={})",
             self.width,
             self.height,
             self.num_color_channels,
             self.has_alpha,
             self.bits_per_sample,
+            self.orientation,
             self.exif.is_some(),
             self.xmp.is_some(),
             self.icc.is_some(),

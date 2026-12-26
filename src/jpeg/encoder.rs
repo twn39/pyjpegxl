@@ -1,3 +1,4 @@
+use crate::jpeg::with_compressor;
 use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -13,7 +14,12 @@ pub fn jpeg_encode_internal(
     let w = width as usize;
     let h = height as usize;
     let c = num_channels as usize;
-    let expected_len = w * h * c;
+    let pitch = w
+        .checked_mul(c)
+        .ok_or_else(|| format!("JPEG row pitch overflow ({w}x{c})"))?;
+    let expected_len = h
+        .checked_mul(pitch)
+        .ok_or_else(|| format!("JPEG pixel buffer size overflow ({w}x{h}x{c})"))?;
     if data.len() != expected_len {
         return Err(format!(
             "Data length mismatch: expected {} bytes ({}x{}x{}), got {}",
@@ -39,27 +45,24 @@ pub fn jpeg_encode_internal(
     let image = turbojpeg::Image {
         pixels: data,
         width: w,
-        pitch: w * c,
+        pitch,
         height: h,
         format,
     };
 
-    let mut compressor = turbojpeg::Compressor::new()
-        .map_err(|e| format!("Failed to create JPEG compressor: {e}"))?;
+    with_compressor(|compressor| {
+        compressor
+            .set_subsamp(subsamp)
+            .map_err(|e| format!("Failed to set JPEG subsampling: {e}"))?;
 
-    compressor
-        .set_subsamp(subsamp)
-        .map_err(|e| format!("Failed to set JPEG subsampling: {e}"))?;
+        compressor
+            .set_quality(quality.clamp(1, 100))
+            .map_err(|e| format!("Failed to set JPEG quality: {e}"))?;
 
-    compressor
-        .set_quality(quality.clamp(1, 100))
-        .map_err(|e| format!("Failed to set JPEG quality: {e}"))?;
-
-    let compressed = compressor
-        .compress_to_vec(image)
-        .map_err(|e| format!("Failed to compress JPEG: {e}"))?;
-
-    Ok(compressed)
+        compressor
+            .compress_to_vec(image)
+            .map_err(|e| format!("Failed to compress JPEG: {e}"))
+    })
 }
 
 /// Encode raw pixel data to JPEG format.

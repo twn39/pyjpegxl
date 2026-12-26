@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -85,7 +85,11 @@ def to_tensor(
     return tensor
 
 
-def from_tensor(tensor: Any) -> np.ndarray:
+def from_tensor(
+    tensor: Any,
+    *,
+    layout: Literal["auto", "hwc", "chw"] = "auto",
+) -> np.ndarray:
     """Convert a PyTorch Tensor back to a C-contiguous NumPy array (H, W, C).
 
     Automatically handles GPU detachment, CPU transfer, and (C, H, W) -> (H, W, C)
@@ -93,16 +97,22 @@ def from_tensor(tensor: Any) -> np.ndarray:
 
     Args:
         tensor: PyTorch Tensor of shape (H, W), (H, W, C), or (C, H, W).
+        layout: Dimension interpretation for 3D tensors ("auto", "hwc", or "chw").
 
     Returns:
         C-contiguous NumPy array.
     """
     _check_torch()
+    if layout not in ("auto", "hwc", "chw"):
+        raise ValueError(f"Unsupported layout: '{layout}'. Expected 'auto', 'hwc', or 'chw'")
+
     t = tensor.detach().cpu()
 
-    # If tensor is in (C, H, W) format, permute back to (H, W, C)
-    if t.ndim == 3 and t.shape[0] in (1, 3, 4) and (t.shape[0] < t.shape[1] and t.shape[0] < t.shape[2]):
-        t = t.permute(1, 2, 0)
+    if t.ndim == 3:
+        if layout == "chw":
+            t = t.permute(1, 2, 0)
+        elif layout == "auto" and t.shape[0] in (1, 2, 3, 4) and t.shape[0] < t.shape[1] and t.shape[0] < t.shape[2]:
+            t = t.permute(1, 2, 0)
 
     if not t.is_contiguous():
         t = t.contiguous()
@@ -132,8 +142,11 @@ def decode_into_tensor(
     _check_torch()
     if not tensor.is_contiguous():
         raise ValueError("Target tensor must be contiguous")
-    if tensor.is_cuda:
+    device = getattr(tensor, "device", None)
+    if getattr(tensor, "is_cuda", False) or (device is not None and getattr(device, "type", "cpu") != "cpu"):
         raise ValueError("Target tensor must be on CPU (supports Pinned Memory)")
+    if getattr(tensor, "requires_grad", False):
+        raise ValueError("Target tensor must not require gradients")
 
     arr = tensor.numpy()
     if is_jpeg is True or (is_jpeg is None and sniff_bytes(data[:16]) == "jpeg"):

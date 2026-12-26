@@ -1,14 +1,218 @@
-use crate::common::runner::get_shared_c_runner;
+use crate::common::guards::EncoderGuard;
+use crate::common::runner::{get_shared_c_runner, ActiveCallGuard};
 use crate::jxl::types::EncoderSpeed;
 use jpegxl_rs::encode::{ColorEncoding, EncoderFrame, Metadata as JxlMetadata};
 use jpegxl_rs::encoder_builder;
+use jpegxl_sys::common::types::{
+    JxlBool, JxlBoxType, JxlDataType, JxlEndianness, JxlPixelFormat,
+};
+use jpegxl_sys::encoder::encode::{
+    JxlEncoderAddBox, JxlEncoderAddImageFrame, JxlEncoderCloseBoxes, JxlEncoderCloseInput,
+    JxlEncoderCreate, JxlEncoderDistanceFromQuality, JxlEncoderFrameSettingId,
+    JxlEncoderFrameSettingsCreate, JxlEncoderFrameSettingsSetOption, JxlEncoderInitBasicInfo,
+    JxlEncoderProcessOutput, JxlEncoderSetBasicInfo, JxlEncoderSetCodestreamLevel,
+    JxlEncoderSetFrameDistance, JxlEncoderSetFrameLossless, JxlEncoderSetICCProfile,
+    JxlEncoderSetParallelRunner, JxlEncoderStatus, JxlEncoderUseBoxes, JxlEncoderUseContainer,
+};
 use numpy::{Element, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
+use std::ptr;
+
+fn checked_expected_len(width: u32, height: u32, num_channels: u32) -> Result<usize, String> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(num_channels as usize))
+        .ok_or_else(|| {
+            format!(
+                "Image dimensions overflow buffer size calculation ({}x{}x{})",
+                width, height, num_channels
+            )
+        })
+}
+
+fn is_valid_icc_profile(data: &[u8]) -> bool {
+    data.len() >= 128 && &data[36..40] == b"acsp"
+}
+
+fn encode_with_standard_icc<T>(
+    data: &[T],
+    data_type: JxlDataType,
+    bits_per_sample: u32,
+    exponent_bits_per_sample: u32,
+    width: u32,
+    height: u32,
+    lossless: bool,
+    quality: f32,
+    speed: EncoderSpeed,
+    num_channels: u32,
+    exif: Option<&[u8]>,
+    xmp: Option<&[u8]>,
+    icc: &[u8],
+    intensity_target: Option<f32>,
+) -> Result<Vec<u8>, String> {
+    unsafe {
+        let enc = JxlEncoderCreate(ptr::null());
+        if enc.is_null() {
+            return Err("Failed to create JXL encoder".into());
+        }
+        let _enc_guard = EncoderGuard(enc);
+
+        let _runner_ref = get_shared_c_runner();
+        if let Some(ref r) = _runner_ref {
+            r.configure_for_image(width, height);
+            if JxlEncoderSetParallelRunner(enc, r.runner_fn(), r.as_ptr())
+                != JxlEncoderStatus::Success
+            {
+                return Err("Failed to set parallel runner on encoder".into());
+            }
+        }
+
+        let has_boxes = exif.is_some() || xmp.is_some();
+        if has_boxes {
+            if JxlEncoderUseContainer(enc, JxlBool::True) != JxlEncoderStatus::Success {
+                return Err("Failed to enable JXL container".into());
+            }
+            if JxlEncoderUseBoxes(enc) != JxlEncoderStatus::Success {
+                return Err("Failed to enable JXL metadata boxes".into());
+            }
+        }
+
+        let mut basic_info = MaybeUninit::zeroed();
+        JxlEncoderInitBasicInfo(basic_info.as_mut_ptr());
+        let mut basic_info = basic_info.assume_init();
+        basic_info.xsize = width;
+        basic_info.ysize = height;
+        basic_info.bits_per_sample = bits_per_sample;
+        basic_info.exponent_bits_per_sample = exponent_bits_per_sample;
+        let has_alpha = num_channels == 2 || num_channels == 4;
+        basic_info.num_color_channels = if num_channels == 1 || num_channels == 2 {
+            1
+        } else {
+            3
+        };
+        if has_alpha {
+            basic_info.num_extra_channels = 1;
+            basic_info.alpha_bits = bits_per_sample;
+            basic_info.alpha_exponent_bits = exponent_bits_per_sample;
+        }
+        // Per libjxl specification, uses_original_profile controls internal RGB vs XYB
+        // (true for lossless, false for lossy VarDCT), independent of ICC attachment.
+        let use_orig = lossless || quality == 0.0;
+        basic_info.uses_original_profile = JxlBool::from(use_orig);
+        if let Some(it) = intensity_target {
+            basic_info.intensity_target = it;
+        }
+        if bits_per_sample > 12 && use_orig {
+            let _ = JxlEncoderSetCodestreamLevel(enc, 10);
+        }
+
+        if JxlEncoderSetBasicInfo(enc, &basic_info) != JxlEncoderStatus::Success {
+            return Err("Failed to set JXL basic info".into());
+        }
+        if JxlEncoderSetICCProfile(enc, icc.as_ptr(), icc.len()) != JxlEncoderStatus::Success {
+            return Err("Failed to set standard ICC profile on JXL encoder".into());
+        }
+
+        if let Some(e) = exif {
+            let box_type = JxlBoxType([b'E' as i8, b'x' as i8, b'i' as i8, b'f' as i8]);
+            if JxlEncoderAddBox(enc, &box_type, e.as_ptr(), e.len(), JxlBool::True)
+                != JxlEncoderStatus::Success
+            {
+                return Err("Failed to add Exif box".into());
+            }
+        }
+        if let Some(x) = xmp {
+            let box_type = JxlBoxType([b'x' as i8, b'm' as i8, b'l' as i8, b' ' as i8]);
+            if JxlEncoderAddBox(enc, &box_type, x.as_ptr(), x.len(), JxlBool::True)
+                != JxlEncoderStatus::Success
+            {
+                return Err("Failed to add XMP box".into());
+            }
+        }
+
+        let frame_settings = JxlEncoderFrameSettingsCreate(enc, ptr::null());
+        if frame_settings.is_null() {
+            return Err("Failed to create JXL frame settings".into());
+        }
+        if JxlEncoderFrameSettingsSetOption(
+            frame_settings,
+            JxlEncoderFrameSettingId::Effort,
+            speed as i64,
+        ) != JxlEncoderStatus::Success
+        {
+            return Err("Failed to set JXL encoder effort".into());
+        }
+
+        if lossless {
+            if JxlEncoderSetFrameLossless(frame_settings, JxlBool::True)
+                != JxlEncoderStatus::Success
+            {
+                return Err("Failed to set lossless frame setting".into());
+            }
+        } else {
+            let dist = if quality > 15.0 {
+                JxlEncoderDistanceFromQuality(quality.clamp(0.0, 100.0))
+            } else {
+                quality.max(0.0)
+            };
+            if JxlEncoderSetFrameDistance(frame_settings, dist) != JxlEncoderStatus::Success {
+                return Err("Failed to set frame distance".into());
+            }
+        }
+
+        let pixel_format = JxlPixelFormat {
+            num_channels,
+            data_type,
+            endianness: JxlEndianness::Native,
+            align: 0,
+        };
+        let byte_len = std::mem::size_of_val(data);
+        if JxlEncoderAddImageFrame(
+            frame_settings,
+            &pixel_format,
+            data.as_ptr() as *const c_void,
+            byte_len,
+        ) != JxlEncoderStatus::Success
+        {
+            return Err("Failed to add image frame to JXL encoder".into());
+        }
+
+        if has_boxes {
+            JxlEncoderCloseBoxes(enc);
+        }
+        JxlEncoderCloseInput(enc);
+
+        let mut output = Vec::with_capacity(65536);
+        let chunk_size = 65536usize;
+        loop {
+            let offset = output.len();
+            output.resize(offset + chunk_size, 0u8);
+            let mut next_out = output.as_mut_ptr().add(offset);
+            let mut avail_out = chunk_size;
+
+            let status = JxlEncoderProcessOutput(enc, &mut next_out, &mut avail_out);
+            let bytes_written = chunk_size - avail_out;
+            output.truncate(offset + bytes_written);
+
+            match status {
+                JxlEncoderStatus::Success => break,
+                JxlEncoderStatus::NeedMoreOutput => continue,
+                JxlEncoderStatus::Error => {
+                    return Err("JXL encoder error during output".into());
+                }
+            }
+        }
+
+        Ok(output)
+    }
+}
 
 macro_rules! impl_encode_internal {
-    ($fn_name:ident, $t:ty, $luma_encoding:expr) => {
+    ($fn_name:ident, $t:ty, $luma_encoding:expr, $jxl_dtype:expr, $bps:expr, $ebps:expr) => {
         pub fn $fn_name(
             data: &[$t],
             width: u32,
@@ -22,7 +226,7 @@ macro_rules! impl_encode_internal {
             icc: Option<&[u8]>,
             intensity_target: Option<f32>,
         ) -> Result<Vec<u8>, String> {
-            let expected_len = (width * height * num_channels) as usize;
+            let expected_len = checked_expected_len(width, height, num_channels)?;
             if data.len() != expected_len {
                 return Err(format!(
                     "Data length mismatch: expected {} elements ({}x{}x{}), got {}",
@@ -32,6 +236,27 @@ macro_rules! impl_encode_internal {
                     num_channels,
                     data.len()
                 ));
+            }
+
+            let _active_guard = ActiveCallGuard::enter();
+
+            if let Some(i) = icc.filter(|b| is_valid_icc_profile(b)) {
+                return encode_with_standard_icc(
+                    data,
+                    $jxl_dtype,
+                    $bps,
+                    $ebps,
+                    width,
+                    height,
+                    lossless,
+                    quality,
+                    speed,
+                    num_channels,
+                    exif,
+                    xmp,
+                    i,
+                    intensity_target,
+                );
             }
 
             let has_alpha = num_channels == 2 || num_channels == 4;
@@ -61,11 +286,7 @@ macro_rules! impl_encode_internal {
                 encoder.quality = 0.0;
             } else {
                 let dist = if quality > 15.0 {
-                    unsafe {
-                        jpegxl_sys::encoder::encode::JxlEncoderDistanceFromQuality(
-                            quality.clamp(0.0, 100.0),
-                        )
-                    }
+                    unsafe { JxlEncoderDistanceFromQuality(quality.clamp(0.0, 100.0)) }
                 } else {
                     quality.max(0.0)
                 };
@@ -94,9 +315,9 @@ macro_rules! impl_encode_internal {
     };
 }
 
-impl_encode_internal!(encode_internal_u8, u8, ColorEncoding::SrgbLuma);
-impl_encode_internal!(encode_internal_u16, u16, ColorEncoding::SrgbLuma);
-impl_encode_internal!(encode_internal_f32, f32, ColorEncoding::LinearSrgbLuma);
+impl_encode_internal!(encode_internal_u8, u8, ColorEncoding::SrgbLuma, JxlDataType::Uint8, 8, 0);
+impl_encode_internal!(encode_internal_u16, u16, ColorEncoding::SrgbLuma, JxlDataType::Uint16, 16, 0);
+impl_encode_internal!(encode_internal_f32, f32, ColorEncoding::LinearSrgbLuma, JxlDataType::Float, 32, 8);
 
 /// Encode raw pixel data to JPEG XL format.
 ///
@@ -156,29 +377,53 @@ pub fn encode_from_numpy<'py>(
     intensity_target: Option<f32>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if let Ok(arr_u8) = array.extract::<PyReadonlyArrayDyn<'py, u8>>() {
-        encode_typed_array(
-            py,
-            arr_u8,
-            |data, w, h, c| {
-                encode_internal_u8(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
-            },
-        )
+        encode_typed_array(py, arr_u8, |data, w, h, c| {
+            encode_internal_u8(
+                data,
+                w,
+                h,
+                lossless,
+                quality,
+                speed,
+                c,
+                exif,
+                xmp,
+                icc,
+                intensity_target,
+            )
+        })
     } else if let Ok(arr_u16) = array.extract::<PyReadonlyArrayDyn<'py, u16>>() {
-        encode_typed_array(
-            py,
-            arr_u16,
-            |data, w, h, c| {
-                encode_internal_u16(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
-            },
-        )
+        encode_typed_array(py, arr_u16, |data, w, h, c| {
+            encode_internal_u16(
+                data,
+                w,
+                h,
+                lossless,
+                quality,
+                speed,
+                c,
+                exif,
+                xmp,
+                icc,
+                intensity_target,
+            )
+        })
     } else if let Ok(arr_f32) = array.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        encode_typed_array(
-            py,
-            arr_f32,
-            |data, w, h, c| {
-                encode_internal_f32(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
-            },
-        )
+        encode_typed_array(py, arr_f32, |data, w, h, c| {
+            encode_internal_f32(
+                data,
+                w,
+                h,
+                lossless,
+                quality,
+                speed,
+                c,
+                exif,
+                xmp,
+                icc,
+                intensity_target,
+            )
+        })
     } else {
         Err(PyTypeError::new_err(
             "Unsupported array dtype. Supported dtypes are uint8, uint16, and float32.",

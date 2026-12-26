@@ -12,6 +12,8 @@ from pyjpegxl._pyjpegxl import (
     EncoderSpeed,
     JpegInfo,
     Metadata,
+    _jpeg_probe_file,
+    _probe_file,
     decode_to_numpy,
     encode_from_numpy,
     jpeg_decode_to_numpy,
@@ -19,7 +21,7 @@ from pyjpegxl._pyjpegxl import (
     jpeg_probe,
     probe,
 )
-from pyjpegxl._sniff import sniff_source
+from pyjpegxl._sniff import sniff_bytes, sniff_source
 
 
 def imread(
@@ -141,6 +143,16 @@ def probe_image(
     Returns:
         Metadata (for JXL) or JpegInfo (for JPEG).
     """
+    if isinstance(source, (str, os.PathLike)):
+        path_str = os.fspath(source)
+        with open(path_str, "rb") as f:
+            fmt = sniff_bytes(f.read(32))
+        if fmt == "jxl":
+            return _probe_file(path_str)
+        if fmt == "jpeg":
+            return _jpeg_probe_file(path_str)
+        raise ValueError("Unsupported or corrupted image format: neither JPEG nor JPEG XL magic header found")
+
     fmt, data = sniff_source(source)
     if fmt == "jxl":
         return probe(data)

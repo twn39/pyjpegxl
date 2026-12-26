@@ -13,12 +13,12 @@ import numpy as np
 from pyjpegxl._pyjpegxl import (
     EncoderSpeed,
     Metadata,
+    _probe_file,
     decode,
     decode_into,
     decode_to_numpy,
     encode,
     encode_from_numpy,
-    probe,
 )
 
 
@@ -33,8 +33,7 @@ def probe_file(path: str | os.PathLike) -> Metadata:
     Returns:
         Image Metadata (width, height, channels, alpha, bit depth, HDR nits, ICC/EXIF/XMP).
     """
-    with open(path, "rb") as f:
-        return probe(f.read())
+    return _probe_file(os.fspath(path))
 
 
 def read(path: str | os.PathLike, *, dtype: str | None = None) -> tuple[Metadata, bytes]:

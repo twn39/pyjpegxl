@@ -6,7 +6,7 @@ import io
 import os
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import numpy as np
@@ -26,6 +26,7 @@ class Metadata:
     bits_per_sample: int
     intensity_target: float
     min_nits: float
+    orientation: int
     exif: bytes | None
     xmp: bytes | None
     icc: bytes | None
@@ -117,7 +118,6 @@ def encode(
     exif: bytes | None = None,
     xmp: bytes | None = None,
     icc: bytes | None = None,
-    dtype: str | None = None,
     intensity_target: float | None = None,
 ) -> bytes:
     """Encode raw pixel bytes → JXL bytes."""
@@ -196,7 +196,6 @@ def write(
     exif: bytes | None = None,
     xmp: bytes | None = None,
     icc: bytes | None = None,
-    dtype: str | None = None,
     intensity_target: float | None = None,
 ) -> int:
     """Encode raw pixel bytes and write to a JXL file. Returns bytes written."""
@@ -221,7 +220,7 @@ def write_from_numpy(
 # JPEG — Sync bytes API
 # ===========================================================================
 
-def jpeg_decode(data: bytes) -> tuple[JpegInfo, bytes]:
+def jpeg_decode(data: bytes, *, channels: int | None = None) -> tuple[JpegInfo, bytes]:
     """Decode JPEG bytes → (JpegInfo, raw pixel bytes u8)."""
     ...
 
@@ -330,7 +329,6 @@ async def async_encode(
     exif: bytes | None = None,
     xmp: bytes | None = None,
     icc: bytes | None = None,
-    dtype: str | None = None,
     intensity_target: float | None = None,
 ) -> bytes: ...
 async def async_decode_to_numpy(
@@ -372,7 +370,6 @@ async def async_write(
     exif: bytes | None = None,
     xmp: bytes | None = None,
     icc: bytes | None = None,
-    dtype: str | None = None,
     intensity_target: float | None = None,
 ) -> int: ...
 async def async_write_from_numpy(
@@ -532,7 +529,11 @@ def to_tensor(
     normalize: bool = False,
     device: Any = None,
 ) -> Any: ...
-def from_tensor(tensor: Any) -> npt.NDArray[np.generic]: ...
+def from_tensor(
+    tensor: Any,
+    *,
+    layout: Literal["auto", "hwc", "chw"] = "auto",
+) -> npt.NDArray[np.generic]: ...
 def decode_into_tensor(
     data: bytes,
     tensor: Any,

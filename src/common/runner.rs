@@ -14,6 +14,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 static GLOBAL_NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_JXL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+pub struct ActiveCallGuard;
+
+impl ActiveCallGuard {
+    pub fn enter() -> Self {
+        ACTIVE_JXL_CALLS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        ACTIVE_JXL_CALLS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 thread_local! {
     static TLS_LOCAL_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -81,7 +97,13 @@ impl SharedCRunner {
     pub fn configure_for_image(&self, width: u32, height: u32) {
         let cfg = configured_threads();
         let target = if cfg == 0 {
-            unsafe { JxlResizableParallelRunnerSuggestThreads(width as u64, height as u64) as usize }
+            let suggested = unsafe {
+                JxlResizableParallelRunnerSuggestThreads(width as u64, height as u64) as usize
+            };
+            let total_cores = unsafe { JxlThreadParallelRunnerDefaultNumWorkerThreads() }.max(1);
+            let active = ACTIVE_JXL_CALLS.load(Ordering::Relaxed).max(1);
+            let fair_share = (total_cores / active).max(1);
+            suggested.min(fair_share).max(1)
         } else {
             cfg
         };
@@ -91,7 +113,9 @@ impl SharedCRunner {
     pub fn configure_default(&self) {
         let cfg = configured_threads();
         let target = if cfg == 0 {
-            unsafe { JxlThreadParallelRunnerDefaultNumWorkerThreads() }
+            let suggested = unsafe { JxlThreadParallelRunnerDefaultNumWorkerThreads() };
+            let active = ACTIVE_JXL_CALLS.load(Ordering::Relaxed).max(1);
+            (suggested / active).max(1)
         } else {
             cfg
         };

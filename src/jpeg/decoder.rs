@@ -1,5 +1,6 @@
 use crate::jpeg::markers::parse_jpeg_markers;
 use crate::jpeg::types::JpegInfo;
+use crate::jpeg::with_decompressor;
 use numpy::{ndarray, IntoPyArray, PyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -14,63 +15,71 @@ pub fn jpeg_decode_internal(
     data: &[u8],
     requested_channels: Option<u32>,
 ) -> Result<JpegDecodeResult, String> {
-    let mut decompressor = turbojpeg::Decompressor::new()
-        .map_err(|e| format!("Failed to create JPEG decompressor: {e}"))?;
+    with_decompressor(|decompressor| {
+        let header = decompressor
+            .read_header(data)
+            .map_err(|e| format!("Failed to read JPEG header: {e}"))?;
 
-    let header = decompressor
-        .read_header(data)
-        .map_err(|e| format!("Failed to read JPEG header: {e}"))?;
+        let width = header.width;
+        let height = header.height;
 
-    let width = header.width;
-    let height = header.height;
+        let (exif, icc) = parse_jpeg_markers(data);
 
-    let (exif, icc) = parse_jpeg_markers(data);
-
-    let num_channels = match requested_channels {
-        Some(1) => 1,
-        Some(3) => 3,
-        Some(4) => 4,
-        None => {
-            if header.subsamp == turbojpeg::Subsamp::Gray {
-                1
-            } else {
-                3
+        let num_channels = match requested_channels {
+            Some(1) => 1,
+            Some(3) => 3,
+            Some(4) => 4,
+            None => {
+                if header.subsamp == turbojpeg::Subsamp::Gray {
+                    1
+                } else {
+                    3
+                }
             }
-        }
-        Some(c) => return Err(format!("Unsupported channel count for JPEG decoding: {c}")),
-    };
+            Some(c) => return Err(format!("Unsupported channel count for JPEG decoding: {c}")),
+        };
 
-    let format = match num_channels {
-        1 => turbojpeg::PixelFormat::GRAY,
-        3 => turbojpeg::PixelFormat::RGB,
-        4 => turbojpeg::PixelFormat::RGBA,
-        _ => return Err(format!("Unsupported channel count for JPEG decoding: {num_channels}")),
-    };
+        let format = match num_channels {
+            1 => turbojpeg::PixelFormat::GRAY,
+            3 => turbojpeg::PixelFormat::RGB,
+            4 => turbojpeg::PixelFormat::RGBA,
+            _ => {
+                return Err(format!(
+                    "Unsupported channel count for JPEG decoding: {num_channels}"
+                ))
+            }
+        };
 
-    let pitch = width * num_channels as usize;
-    let mut pixels = vec![0u8; height * pitch];
+        let pitch = width
+            .checked_mul(num_channels as usize)
+            .ok_or_else(|| "JPEG row pitch overflow".to_string())?;
+        let total_bytes = height
+            .checked_mul(pitch)
+            .ok_or_else(|| "JPEG pixel buffer size overflow".to_string())?;
+        let mut pixels = vec![0u8; total_bytes];
 
-    let image = turbojpeg::Image {
-        pixels: pixels.as_mut_slice(),
-        width,
-        pitch,
-        height,
-        format,
-    };
+        let image = turbojpeg::Image {
+            pixels: pixels.as_mut_slice(),
+            width,
+            pitch,
+            height,
+            format,
+        };
 
-    decompressor
-        .decompress(data, image)
-        .map_err(|e| format!("Failed to decompress JPEG: {e}"))?;
+        decompressor
+            .decompress(data, image)
+            .map_err(|e| format!("Failed to decompress JPEG: {e}"))?;
 
-    Ok(JpegDecodeResult {
-        info: JpegInfo {
-            width: width as u32,
-            height: height as u32,
-            num_channels,
-            exif,
-            icc,
-        },
-        pixels,
+        Ok(JpegDecodeResult {
+            info: JpegInfo {
+                width: width as u32,
+                height: height as u32,
+                num_channels,
+                exif,
+                icc,
+            },
+            pixels,
+        })
     })
 }
 
@@ -158,8 +167,12 @@ pub fn jpeg_decode_into<'py>(
         ));
     }
 
-    let pitch = w * c as usize;
-    let expected_len = h * pitch;
+    let pitch = w
+        .checked_mul(c as usize)
+        .ok_or_else(|| PyRuntimeError::new_err("JPEG row pitch overflow"))?;
+    let expected_len = h
+        .checked_mul(pitch)
+        .ok_or_else(|| PyRuntimeError::new_err("JPEG buffer size overflow"))?;
     let slice = view.as_slice_mut().ok_or_else(|| {
         PyRuntimeError::new_err(
             "Array must be C-contiguous and writable. Use numpy.ascontiguousarray().",
@@ -175,44 +188,44 @@ pub fn jpeg_decode_into<'py>(
     let slice_ptr_val = slice.as_mut_ptr() as usize;
     let slice_len = slice.len();
 
-    let (exif, icc) = parse_jpeg_markers(data);
-
     let info = py
         .detach(move || -> Result<JpegInfo, String> {
-            let mut decompressor = turbojpeg::Decompressor::new()
-                .map_err(|e| format!("Failed to create JPEG decompressor: {e}"))?;
+            let (exif, icc) = parse_jpeg_markers(data);
 
-            let header = decompressor
-                .read_header(data)
-                .map_err(|e| format!("Failed to read JPEG header: {e}"))?;
+            with_decompressor(|decompressor| {
+                let header = decompressor
+                    .read_header(data)
+                    .map_err(|e| format!("Failed to read JPEG header: {e}"))?;
 
-            if header.width != w || header.height != h {
-                return Err(format!(
-                    "JPEG dimensions ({}x{}) do not match buffer dimensions ({}x{})",
-                    header.width, header.height, w, h
-                ));
-            }
+                if header.width != w || header.height != h {
+                    return Err(format!(
+                        "JPEG dimensions ({}x{}) do not match buffer dimensions ({}x{})",
+                        header.width, header.height, w, h
+                    ));
+                }
 
-            let slice = unsafe { std::slice::from_raw_parts_mut(slice_ptr_val as *mut u8, slice_len) };
+                let slice =
+                    unsafe { std::slice::from_raw_parts_mut(slice_ptr_val as *mut u8, slice_len) };
 
-            let image = turbojpeg::Image {
-                pixels: slice,
-                width: w,
-                pitch,
-                height: h,
-                format,
-            };
+                let image = turbojpeg::Image {
+                    pixels: slice,
+                    width: w,
+                    pitch,
+                    height: h,
+                    format,
+                };
 
-            decompressor
-                .decompress(data, image)
-                .map_err(|e| format!("Failed to decompress JPEG: {e}"))?;
+                decompressor
+                    .decompress(data, image)
+                    .map_err(|e| format!("Failed to decompress JPEG: {e}"))?;
 
-            Ok(JpegInfo {
-                width: w as u32,
-                height: h as u32,
-                num_channels: c,
-                exif,
-                icc,
+                Ok(JpegInfo {
+                    width: w as u32,
+                    height: h as u32,
+                    num_channels: c,
+                    exif,
+                    icc,
+                })
             })
         })
         .map_err(PyRuntimeError::new_err)?;
