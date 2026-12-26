@@ -8,7 +8,7 @@ pub mod transcode;
 use pyo3::prelude::*;
 
 // Threading controls
-use common::runner::{get_num_threads, set_num_threads};
+use common::runner::{_set_local_num_threads, get_num_threads, set_num_threads};
 
 // JXL types and functions
 use jxl::decoder::{decode, decode_into, decode_to_numpy};
@@ -25,8 +25,8 @@ use jpeg::types::JpegInfo;
 // Lossless Transcoding functions
 use transcode::lossless::{jpeg_to_jxl, jxl_to_jpeg};
 
-/// Python module for JPEG XL and JPEG encoding, decoding, and lossless transcoding.
-#[pymodule]
+// decode_into/jpeg_decode_into pass raw NumPy pointers across py.detach without external buffer locking.
+#[pymodule(gil_used = true)]
 fn _pyjpegxl(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // JXL types
     m.add_class::<Metadata>()?;
@@ -43,6 +43,7 @@ fn _pyjpegxl(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Concurrency controls
     m.add_function(wrap_pyfunction!(set_num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(get_num_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_set_local_num_threads, m)?)?;
 
     // JPEG types
     m.add_class::<JpegInfo>()?;

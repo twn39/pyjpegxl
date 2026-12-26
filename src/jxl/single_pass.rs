@@ -3,11 +3,12 @@ use crate::common::runner::get_shared_c_runner;
 use crate::jxl::types::Metadata;
 use jpegxl_sys::common::types::{JxlBool, JxlDataType, JxlEndianness, JxlPixelFormat};
 use jpegxl_sys::decode::{
-    JxlColorProfileTarget, JxlDecoderCreate, JxlDecoderGetBasicInfo, JxlDecoderGetBoxSizeRaw,
-    JxlDecoderGetBoxType, JxlDecoderGetColorAsICCProfile, JxlDecoderGetICCProfileSize,
-    JxlDecoderImageOutBufferSize, JxlDecoderProcessInput, JxlDecoderReleaseBoxBuffer,
-    JxlDecoderSetBoxBuffer, JxlDecoderSetDecompressBoxes, JxlDecoderSetImageOutBuffer,
-    JxlDecoderSetInput, JxlDecoderSetParallelRunner, JxlDecoderStatus, JxlDecoderSubscribeEvents,
+    JxlColorProfileTarget, JxlDecoderCloseInput, JxlDecoderCreate, JxlDecoderGetBasicInfo,
+    JxlDecoderGetBoxSizeRaw, JxlDecoderGetBoxType, JxlDecoderGetColorAsICCProfile,
+    JxlDecoderGetICCProfileSize, JxlDecoderImageOutBufferSize, JxlDecoderProcessInput,
+    JxlDecoderReleaseBoxBuffer, JxlDecoderSetBoxBuffer, JxlDecoderSetDecompressBoxes,
+    JxlDecoderSetImageOutBuffer, JxlDecoderSetInput, JxlDecoderSetParallelRunner,
+    JxlDecoderStatus, JxlDecoderSubscribeEvents,
 };
 use jpegxl_sys::metadata::codestream_header::JxlBasicInfo;
 use std::ffi::c_void;
@@ -111,14 +112,10 @@ fn run_decoder_loop(
         }
         let _dec_guard = DecoderGuard(dec);
 
-        // Attach shared thread runner if configured
         let _runner_ref = get_shared_c_runner();
         if let Some(ref r) = _runner_ref {
-            if JxlDecoderSetParallelRunner(
-                dec,
-                jpegxl_sys::threads::thread_parallel_runner::JxlThreadParallelRunner,
-                r.as_ptr(),
-            ) != JxlDecoderStatus::Success
+            if JxlDecoderSetParallelRunner(dec, r.runner_fn(), r.as_ptr())
+                != JxlDecoderStatus::Success
             {
                 return Err("Failed to set parallel runner on decoder".into());
             }
@@ -138,6 +135,7 @@ fn run_decoder_loop(
         if JxlDecoderSetInput(dec, data.as_ptr(), data.len()) != JxlDecoderStatus::Success {
             return Err("Failed to set decoder input".into());
         }
+        JxlDecoderCloseInput(dec);
 
         let mut width = 0u32;
         let mut height = 0u32;
@@ -173,6 +171,9 @@ fn run_decoder_loop(
                         let info = basic_info.assume_init();
                         width = info.xsize;
                         height = info.ysize;
+                        if let Some(ref r) = _runner_ref {
+                            r.configure_for_image(width, height);
+                        }
                         num_color_channels = info.num_color_channels;
                         has_alpha = info.alpha_bits > 0;
                         bits_per_sample = info.bits_per_sample;

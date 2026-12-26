@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import numpy as np
 
-from pyjpegxl._pyjpegxl import JpegInfo, Metadata, decode_into, jpeg_decode_into
+from pyjpegxl._pyjpegxl import (
+    JpegInfo,
+    Metadata,
+    decode_into,
+    decode_to_numpy,
+    jpeg_decode_into,
+    jpeg_decode_to_numpy,
+)
 from pyjpegxl._sniff import sniff_bytes
 
 
 def _check_torch() -> Any:
     """Ensure PyTorch is installed."""
     try:
-        import torch
-
-        return torch
+        return importlib.import_module("torch")
     except ImportError as e:
         raise ImportError(
             "PyTorch is required for this operation. Install it with: pip install 'pyjpegxl[torch]'"
@@ -49,9 +55,14 @@ def to_tensor(
     torch = _check_torch()
 
     if isinstance(array_or_bytes, (bytes, bytearray, memoryview)):
-        from pyjpegxl._unified import imread
-
-        _, arr = imread(bytes(array_or_bytes))
+        raw = bytes(array_or_bytes)
+        fmt = sniff_bytes(raw[:32])
+        if fmt == "jxl":
+            _, arr = decode_to_numpy(raw)
+        elif fmt == "jpeg":
+            _, arr = jpeg_decode_to_numpy(raw)
+        else:
+            raise ValueError("Unsupported or corrupted image format: neither JPEG nor JPEG XL magic header found")
     else:
         arr = np.ascontiguousarray(array_or_bytes)
 

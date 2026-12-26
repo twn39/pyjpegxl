@@ -1,6 +1,5 @@
 use jpegxl_sys::decode::JxlDecoderDestroy;
 use jpegxl_sys::encoder::encode::JxlEncoderDestroy;
-use jpegxl_sys::threads::thread_parallel_runner::JxlThreadParallelRunnerDestroy;
 
 macro_rules! define_guard {
     ($name:ident, $destroy:path) => {
@@ -17,4 +16,3 @@ macro_rules! define_guard {
 
 define_guard!(EncoderGuard, JxlEncoderDestroy);
 define_guard!(DecoderGuard, JxlDecoderDestroy);
-define_guard!(RunnerGuard, JxlThreadParallelRunnerDestroy);

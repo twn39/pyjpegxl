@@ -1,0 +1,8 @@
+{
+  "exclude": ["target", ".venv", "dist", "images", ".github"],
+  "output": ".codegraph",
+  "cache": true,
+  "exclude_tests_from_clustering": true,
+  "component_naming": "hybrid",
+  "min_internal_resolve_rate": 0.95
+}

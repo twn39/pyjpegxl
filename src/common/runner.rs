@@ -1,15 +1,24 @@
-use jpegxl_rs::ThreadsRunner;
-use jpegxl_sys::threads::thread_parallel_runner::{
-    JxlThreadParallelRunnerCreate, JxlThreadParallelRunnerDefaultNumWorkerThreads,
-    JxlThreadParallelRunnerDestroy,
+use jpegxl_rs::parallel::ParallelRunner;
+use jpegxl_sys::threads::parallel_runner::JxlParallelRunner;
+use jpegxl_sys::threads::resizable_parallel_runner::{
+    JxlResizableParallelRunner, JxlResizableParallelRunnerCreate,
+    JxlResizableParallelRunnerDestroy, JxlResizableParallelRunnerSetThreads,
+    JxlResizableParallelRunnerSuggestThreads,
 };
+use jpegxl_sys::threads::thread_parallel_runner::JxlThreadParallelRunnerDefaultNumWorkerThreads;
 use pyo3::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 static GLOBAL_NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TLS_LOCAL_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
+    static TLS_RUNNER: RefCell<Option<Arc<SharedCRunner>>> = const { RefCell::new(None) };
+}
 
 #[pyfunction]
 pub fn set_num_threads(n: usize) {
@@ -21,55 +30,20 @@ pub fn get_num_threads() -> usize {
     GLOBAL_NUM_THREADS.load(Ordering::SeqCst)
 }
 
-pub fn get_effective_threads() -> usize {
-    let threads = GLOBAL_NUM_THREADS.load(Ordering::Relaxed);
-    if threads == 0 {
-        unsafe { JxlThreadParallelRunnerDefaultNumWorkerThreads() }
-    } else {
-        threads
-    }
+#[pyfunction]
+pub fn _set_local_num_threads(n: Option<usize>) -> Option<usize> {
+    TLS_LOCAL_THREADS.with(|cell| cell.replace(n))
 }
 
-pub fn get_threads_runner() -> Option<ThreadsRunner<'static>> {
-    let threads = GLOBAL_NUM_THREADS.load(Ordering::Relaxed);
-    if threads == 1 {
-        None
-    } else if threads > 1 {
-        ThreadsRunner::new(None, Some(threads))
-    } else {
-        Some(ThreadsRunner::default())
-    }
-}
-
-pub fn with_threads_runner<R>(f: impl FnOnce(Option<&ThreadsRunner<'static>>) -> R) -> R {
-    let threads = GLOBAL_NUM_THREADS.load(Ordering::Relaxed);
-    if threads == 1 {
-        return f(None);
-    }
-
-    let effective = get_effective_threads();
-    TLS_THREADS_RUNNER.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if let Some((cached_threads, ref runner)) = *borrow {
-            if cached_threads == effective {
-                return f(Some(runner));
-            }
-        }
-
-        let new_runner = ThreadsRunner::new(None, Some(effective));
-        if let Some(runner) = new_runner {
-            *borrow = Some((effective, runner));
-            let runner_ref = borrow.as_ref().map(|(_, r)| r);
-            f(runner_ref)
-        } else {
-            *borrow = None;
-            f(None)
-        }
-    })
+fn configured_threads() -> usize {
+    TLS_LOCAL_THREADS
+        .with(|cell| cell.get())
+        .unwrap_or_else(|| GLOBAL_NUM_THREADS.load(Ordering::Relaxed))
 }
 
 pub struct SharedCRunner {
     ptr: *mut c_void,
+    last_threads: AtomicUsize,
 }
 
 unsafe impl Send for SharedCRunner {}
@@ -79,7 +53,7 @@ impl Drop for SharedCRunner {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                JxlThreadParallelRunnerDestroy(self.ptr);
+                JxlResizableParallelRunnerDestroy(self.ptr);
             }
         }
     }
@@ -89,37 +63,73 @@ impl SharedCRunner {
     pub fn as_ptr(&self) -> *mut c_void {
         self.ptr
     }
+
+    pub fn runner_fn(&self) -> JxlParallelRunner {
+        JxlResizableParallelRunner
+    }
+
+    fn set_threads(&self, num_threads: usize) {
+        let target = num_threads.max(1);
+        if self.last_threads.load(Ordering::Relaxed) != target {
+            unsafe {
+                JxlResizableParallelRunnerSetThreads(self.ptr, target);
+            }
+            self.last_threads.store(target, Ordering::Relaxed);
+        }
+    }
+
+    pub fn configure_for_image(&self, width: u32, height: u32) {
+        let cfg = configured_threads();
+        let target = if cfg == 0 {
+            unsafe { JxlResizableParallelRunnerSuggestThreads(width as u64, height as u64) as usize }
+        } else {
+            cfg
+        };
+        self.set_threads(target);
+    }
+
+    pub fn configure_default(&self) {
+        let cfg = configured_threads();
+        let target = if cfg == 0 {
+            unsafe { JxlThreadParallelRunnerDefaultNumWorkerThreads() }
+        } else {
+            cfg
+        };
+        self.set_threads(target);
+    }
 }
 
-use std::cell::RefCell;
+unsafe impl ParallelRunner for SharedCRunner {
+    fn runner(&self) -> JxlParallelRunner {
+        JxlResizableParallelRunner
+    }
 
-thread_local! {
-    static TLS_RUNNER: RefCell<Option<(usize, Arc<SharedCRunner>)>> = const { RefCell::new(None) };
-    static TLS_THREADS_RUNNER: RefCell<Option<(usize, ThreadsRunner<'static>)>> = const { RefCell::new(None) };
+    fn as_opaque_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
 }
 
 pub fn get_shared_c_runner() -> Option<Arc<SharedCRunner>> {
-    let threads = GLOBAL_NUM_THREADS.load(Ordering::Relaxed);
-    if threads == 1 {
+    if configured_threads() == 1 {
         return None;
     }
 
-    let effective = get_effective_threads();
     TLS_RUNNER.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        if let Some((cached_threads, ref runner)) = *borrow {
-            if cached_threads == effective {
-                return Some(runner.clone());
-            }
+        if let Some(ref runner) = *borrow {
+            return Some(runner.clone());
         }
 
-        let ptr = unsafe { JxlThreadParallelRunnerCreate(ptr::null(), effective) };
+        let ptr = unsafe { JxlResizableParallelRunnerCreate(ptr::null()) };
         if ptr.is_null() {
             return None;
         }
 
-        let shared = Arc::new(SharedCRunner { ptr });
-        *borrow = Some((effective, shared.clone()));
+        let shared = Arc::new(SharedCRunner {
+            ptr,
+            last_threads: AtomicUsize::new(1),
+        });
+        *borrow = Some(shared.clone());
         Some(shared)
     })
 }

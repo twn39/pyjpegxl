@@ -2,8 +2,8 @@ use crate::common::guards::{DecoderGuard, EncoderGuard};
 use crate::common::runner::get_shared_c_runner;
 use jpegxl_sys::common::types::JxlBool;
 use jpegxl_sys::decode::{
-    JxlDecoderCreate, JxlDecoderProcessInput, JxlDecoderReleaseJPEGBuffer, JxlDecoderSetInput,
-    JxlDecoderSetJPEGBuffer, JxlDecoderSetParallelRunner, JxlDecoderStatus,
+    JxlDecoderCloseInput, JxlDecoderCreate, JxlDecoderProcessInput, JxlDecoderReleaseJPEGBuffer,
+    JxlDecoderSetInput, JxlDecoderSetJPEGBuffer, JxlDecoderSetParallelRunner, JxlDecoderStatus,
     JxlDecoderSubscribeEvents,
 };
 use jpegxl_sys::encoder::encode::{
@@ -28,14 +28,11 @@ pub fn jpeg_to_jxl_internal(jpeg_data: &[u8]) -> Result<Vec<u8>, String> {
         }
         let _enc_guard = EncoderGuard(enc);
 
-        // Attach shared runner if configured
         let _runner_ref = get_shared_c_runner();
         if let Some(ref r) = _runner_ref {
-            if JxlEncoderSetParallelRunner(
-                enc,
-                jpegxl_sys::threads::thread_parallel_runner::JxlThreadParallelRunner,
-                r.as_ptr(),
-            ) != JxlEncoderStatus::Success
+            r.configure_default();
+            if JxlEncoderSetParallelRunner(enc, r.runner_fn(), r.as_ptr())
+                != JxlEncoderStatus::Success
             {
                 return Err("Failed to set parallel runner".into());
             }
@@ -100,14 +97,10 @@ pub fn jxl_to_jpeg_internal(jxl_data: &[u8]) -> Result<Vec<u8>, String> {
         }
         let _dec_guard = DecoderGuard(dec);
 
-        // Attach shared runner if configured
         let _runner_ref = get_shared_c_runner();
         if let Some(ref r) = _runner_ref {
-            let _ = JxlDecoderSetParallelRunner(
-                dec,
-                jpegxl_sys::threads::thread_parallel_runner::JxlThreadParallelRunner,
-                r.as_ptr(),
-            );
+            r.configure_default();
+            let _ = JxlDecoderSetParallelRunner(dec, r.runner_fn(), r.as_ptr());
         }
 
         // We must subscribe to FULLIMAGE along with JPEGRECONSTRUCTION.
@@ -120,6 +113,7 @@ pub fn jxl_to_jpeg_internal(jxl_data: &[u8]) -> Result<Vec<u8>, String> {
         if JxlDecoderSetInput(dec, jxl_data.as_ptr(), jxl_data.len()) != JxlDecoderStatus::Success {
             return Err("Failed to set decoder input".into());
         }
+        JxlDecoderCloseInput(dec);
 
         let mut jpeg_buf: Vec<u8> = vec![0u8; jxl_data.len() * 2];
         let mut jpeg_buf_offset = 0usize;

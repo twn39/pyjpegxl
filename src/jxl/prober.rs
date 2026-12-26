@@ -2,10 +2,11 @@ use crate::common::guards::DecoderGuard;
 use crate::jxl::types::Metadata;
 use jpegxl_sys::common::types::JxlBool;
 use jpegxl_sys::decode::{
-    JxlColorProfileTarget, JxlDecoderCreate, JxlDecoderGetBasicInfo, JxlDecoderGetBoxSizeRaw,
-    JxlDecoderGetBoxType, JxlDecoderGetColorAsICCProfile, JxlDecoderGetICCProfileSize,
-    JxlDecoderProcessInput, JxlDecoderReleaseBoxBuffer, JxlDecoderSetBoxBuffer,
-    JxlDecoderSetDecompressBoxes, JxlDecoderSetInput, JxlDecoderStatus, JxlDecoderSubscribeEvents,
+    JxlColorProfileTarget, JxlDecoderCloseInput, JxlDecoderCreate, JxlDecoderGetBasicInfo,
+    JxlDecoderGetBoxSizeRaw, JxlDecoderGetBoxType, JxlDecoderGetColorAsICCProfile,
+    JxlDecoderGetICCProfileSize, JxlDecoderProcessInput, JxlDecoderReleaseBoxBuffer,
+    JxlDecoderSetBoxBuffer, JxlDecoderSetDecompressBoxes, JxlDecoderSetInput, JxlDecoderStatus,
+    JxlDecoderSubscribeEvents,
 };
 use jpegxl_sys::metadata::codestream_header::JxlBasicInfo;
 use pyo3::exceptions::PyRuntimeError;
@@ -33,6 +34,7 @@ pub fn probe_internal(data: &[u8]) -> Result<Metadata, String> {
         if JxlDecoderSetInput(dec, data.as_ptr(), data.len()) != JxlDecoderStatus::Success {
             return Err("Failed to set decoder input".into());
         }
+        JxlDecoderCloseInput(dec);
 
         let mut width = 0u32;
         let mut height = 0u32;

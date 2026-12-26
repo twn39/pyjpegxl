@@ -1,8 +1,8 @@
-use crate::common::runner::with_threads_runner;
+use crate::common::runner::get_shared_c_runner;
 use crate::jxl::types::EncoderSpeed;
 use jpegxl_rs::encode::{ColorEncoding, EncoderFrame, Metadata as JxlMetadata};
 use jpegxl_rs::encoder_builder;
-use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::{Element, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -35,70 +35,61 @@ macro_rules! impl_encode_internal {
             }
 
             let has_alpha = num_channels == 2 || num_channels == 4;
+            let runner_ref = get_shared_c_runner();
+            let mut encoder = if let Some(ref r) = runner_ref {
+                r.configure_for_image(width, height);
+                encoder_builder()
+                    .parallel_runner(r.as_ref())
+                    .speed(speed.into())
+                    .has_alpha(has_alpha)
+                    .build()
+            } else {
+                encoder_builder()
+                    .speed(speed.into())
+                    .has_alpha(has_alpha)
+                    .build()
+            }
+            .map_err(|e| format!("Failed to create encoder: {e}"))?;
 
-            with_threads_runner(|runner| {
-                let mut encoder = if let Some(r) = runner {
-                    encoder_builder()
-                        .parallel_runner(r)
-                        .speed(speed.into())
-                        .has_alpha(has_alpha)
-                        .build()
+            if num_channels == 1 || num_channels == 2 {
+                encoder.color_encoding = Some($luma_encoding);
+            }
+
+            if lossless {
+                encoder.lossless = Some(true);
+                encoder.uses_original_profile = true;
+                encoder.quality = 0.0;
+            } else {
+                let dist = if quality > 15.0 {
+                    unsafe {
+                        jpegxl_sys::encoder::encode::JxlEncoderDistanceFromQuality(
+                            quality.clamp(0.0, 100.0),
+                        )
+                    }
                 } else {
-                    encoder_builder()
-                        .speed(speed.into())
-                        .has_alpha(has_alpha)
-                        .build()
-                }
-                .map_err(|e| format!("Failed to create encoder: {e}"))?;
+                    quality.max(0.0)
+                };
+                encoder.quality = dist;
+            }
 
-                if num_channels == 1 || num_channels == 2 {
-                    encoder.color_encoding = Some($luma_encoding);
-                }
+            if let Some(it) = intensity_target {
+                encoder.target_intensity = Some(it);
+            }
 
-                if lossless {
-                    encoder.lossless = Some(true);
-                    encoder.uses_original_profile = true;
-                    encoder.quality = 0.0;
-                } else {
-                    let dist = if quality > 15.0 {
-                        unsafe {
-                            jpegxl_sys::encoder::encode::JxlEncoderDistanceFromQuality(
-                                quality.clamp(0.0, 100.0),
-                            )
-                        }
-                    } else {
-                        quality.max(0.0)
-                    };
-                    encoder.quality = dist;
-                }
+            if let Some(e) = exif {
+                encoder.add_metadata(&JxlMetadata::Exif(e), true);
+            }
+            if let Some(x) = xmp {
+                encoder.add_metadata(&JxlMetadata::Xmp(x), true);
+            }
+            if let Some(i) = icc {
+                encoder.add_metadata(&JxlMetadata::Custom(*b"prof", i), false);
+            }
 
-                if let Some(it) = intensity_target {
-                    encoder.target_intensity = Some(it);
-                }
-
-                if let Some(e) = exif {
-                    encoder
-                        .add_metadata(&JxlMetadata::Exif(e), true)
-                        .map_err(|e| format!("Failed adding exif: {e}"))?;
-                }
-                if let Some(x) = xmp {
-                    encoder
-                        .add_metadata(&JxlMetadata::Xmp(x), true)
-                        .map_err(|e| format!("Failed adding xmp: {e}"))?;
-                }
-                if let Some(i) = icc {
-                    encoder
-                        .add_metadata(&JxlMetadata::Custom(*b"prof", i), false)
-                        .map_err(|e| format!("Failed adding icc: {e}"))?;
-                }
-
-                let frame = EncoderFrame::new(data).num_channels(num_channels);
-                let result = encoder
-                    .encode_frame::<$t, $t>(&frame, width, height)
-                    .map_err(|e| format!("Failed to encode: {e}"))?;
-
-                Ok(result.data)
-            })
+            let frame = EncoderFrame::new(data).num_channels(num_channels);
+            encoder
+                .encode_frame::<$t>(&frame, width, height)
+                .map_err(|e| format!("Failed to encode: {e}"))
         }
     };
 }
@@ -165,103 +156,57 @@ pub fn encode_from_numpy<'py>(
     intensity_target: Option<f32>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if let Ok(arr_u8) = array.extract::<PyReadonlyArrayDyn<'py, u8>>() {
-        let (height, width, num_channels) = parse_array_shape(arr_u8.shape())?;
-        let view = arr_u8.as_array();
-        if !view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let data = view.as_slice().ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "Array is not contiguous or memory layout is invalid. Use numpy.ascontiguousarray().",
-            )
-        })?;
-        let jxl = py
-            .detach(|| {
-                encode_internal_u8(
-                    data,
-                    width,
-                    height,
-                    lossless,
-                    quality,
-                    speed,
-                    num_channels,
-                    exif,
-                    xmp,
-                    icc,
-                    intensity_target,
-                )
-            })
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(PyBytes::new(py, &jxl))
+        encode_typed_array(
+            py,
+            arr_u8,
+            |data, w, h, c| {
+                encode_internal_u8(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
+            },
+        )
     } else if let Ok(arr_u16) = array.extract::<PyReadonlyArrayDyn<'py, u16>>() {
-        let (height, width, num_channels) = parse_array_shape(arr_u16.shape())?;
-        let view = arr_u16.as_array();
-        if !view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let data = view.as_slice().ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "Array is not contiguous or memory layout is invalid. Use numpy.ascontiguousarray().",
-            )
-        })?;
-        let jxl = py
-            .detach(|| {
-                encode_internal_u16(
-                    data,
-                    width,
-                    height,
-                    lossless,
-                    quality,
-                    speed,
-                    num_channels,
-                    exif,
-                    xmp,
-                    icc,
-                    intensity_target,
-                )
-            })
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(PyBytes::new(py, &jxl))
+        encode_typed_array(
+            py,
+            arr_u16,
+            |data, w, h, c| {
+                encode_internal_u16(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
+            },
+        )
     } else if let Ok(arr_f32) = array.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        let (height, width, num_channels) = parse_array_shape(arr_f32.shape())?;
-        let view = arr_f32.as_array();
-        if !view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let data = view.as_slice().ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "Array is not contiguous or memory layout is invalid. Use numpy.ascontiguousarray().",
-            )
-        })?;
-        let jxl = py
-            .detach(|| {
-                encode_internal_f32(
-                    data,
-                    width,
-                    height,
-                    lossless,
-                    quality,
-                    speed,
-                    num_channels,
-                    exif,
-                    xmp,
-                    icc,
-                    intensity_target,
-                )
-            })
-            .map_err(PyRuntimeError::new_err)?;
-        Ok(PyBytes::new(py, &jxl))
+        encode_typed_array(
+            py,
+            arr_f32,
+            |data, w, h, c| {
+                encode_internal_f32(data, w, h, lossless, quality, speed, c, exif, xmp, icc, intensity_target)
+            },
+        )
     } else {
         Err(PyTypeError::new_err(
             "Unsupported array dtype. Supported dtypes are uint8, uint16, and float32.",
         ))
     }
+}
+
+fn encode_typed_array<'py, T: Element + Sync>(
+    py: Python<'py>,
+    arr: PyReadonlyArrayDyn<'py, T>,
+    encode_fn: impl FnOnce(&[T], u32, u32, u32) -> Result<Vec<u8>, String> + Send,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let (height, width, num_channels) = parse_array_shape(arr.shape())?;
+    let view = arr.as_array();
+    if !view.is_standard_layout() {
+        return Err(PyRuntimeError::new_err(
+            "Array must be C-contiguous. Use numpy.ascontiguousarray().",
+        ));
+    }
+    let data = view.as_slice().ok_or_else(|| {
+        PyRuntimeError::new_err(
+            "Array is not contiguous or memory layout is invalid. Use numpy.ascontiguousarray().",
+        )
+    })?;
+    let jxl = py
+        .detach(|| encode_fn(data, width, height, num_channels))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(PyBytes::new(py, &jxl))
 }
 
 fn parse_array_shape(shape: &[usize]) -> PyResult<(u32, u32, u32)> {

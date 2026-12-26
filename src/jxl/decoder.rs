@@ -1,7 +1,7 @@
 use crate::jxl::single_pass::{decode_jxl_into, decode_jxl_single_pass, DecodedPixels};
 use crate::jxl::types::Metadata;
 use jpegxl_sys::common::types::JxlDataType;
-use numpy::{ndarray, IntoPyArray, PyReadwriteArrayDyn, PyUntypedArrayMethods};
+use numpy::{ndarray, Element, IntoPyArray, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -77,86 +77,40 @@ pub fn decode_into<'py>(
     data: &[u8],
     out: &Bound<'py, PyAny>,
 ) -> PyResult<Metadata> {
-    if let Ok(mut arr_u8) = out.extract::<PyReadwriteArrayDyn<'py, u8>>() {
-        let shape = arr_u8.shape();
-        let (h, w, c) = extract_dims(shape)?;
-        let mut array_view = arr_u8.as_array_mut();
-        if !array_view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let out_byte_len = array_view.len();
-        let out_ptr_val = array_view.as_mut_ptr() as usize;
-
-        py.detach(move || {
-            let out_ptr = out_ptr_val as *mut c_void;
-            decode_jxl_into(
-                data,
-                out_ptr,
-                out_byte_len,
-                JxlDataType::Uint8,
-                c,
-                w,
-                h,
-            )
-        })
-        .map_err(PyRuntimeError::new_err)
-    } else if let Ok(mut arr_u16) = out.extract::<PyReadwriteArrayDyn<'py, u16>>() {
-        let shape = arr_u16.shape();
-        let (h, w, c) = extract_dims(shape)?;
-        let mut array_view = arr_u16.as_array_mut();
-        if !array_view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let out_byte_len = array_view.len() * std::mem::size_of::<u16>();
-        let out_ptr_val = array_view.as_mut_ptr() as usize;
-
-        py.detach(move || {
-            let out_ptr = out_ptr_val as *mut c_void;
-            decode_jxl_into(
-                data,
-                out_ptr,
-                out_byte_len,
-                JxlDataType::Uint16,
-                c,
-                w,
-                h,
-            )
-        })
-        .map_err(PyRuntimeError::new_err)
-    } else if let Ok(mut arr_f32) = out.extract::<PyReadwriteArrayDyn<'py, f32>>() {
-        let shape = arr_f32.shape();
-        let (h, w, c) = extract_dims(shape)?;
-        let mut array_view = arr_f32.as_array_mut();
-        if !array_view.is_standard_layout() {
-            return Err(PyRuntimeError::new_err(
-                "Array must be C-contiguous. Use numpy.ascontiguousarray().",
-            ));
-        }
-        let out_byte_len = array_view.len() * std::mem::size_of::<f32>();
-        let out_ptr_val = array_view.as_mut_ptr() as usize;
-
-        py.detach(move || {
-            let out_ptr = out_ptr_val as *mut c_void;
-            decode_jxl_into(
-                data,
-                out_ptr,
-                out_byte_len,
-                JxlDataType::Float,
-                c,
-                w,
-                h,
-            )
-        })
-        .map_err(PyRuntimeError::new_err)
+    if let Ok(arr_u8) = out.extract::<PyReadwriteArrayDyn<'py, u8>>() {
+        decode_into_typed(py, data, arr_u8, JxlDataType::Uint8)
+    } else if let Ok(arr_u16) = out.extract::<PyReadwriteArrayDyn<'py, u16>>() {
+        decode_into_typed(py, data, arr_u16, JxlDataType::Uint16)
+    } else if let Ok(arr_f32) = out.extract::<PyReadwriteArrayDyn<'py, f32>>() {
+        decode_into_typed(py, data, arr_f32, JxlDataType::Float)
     } else {
         Err(PyTypeError::new_err(
             "Expected writable NumPy array of dtype uint8, uint16, or float32.",
         ))
     }
+}
+
+fn decode_into_typed<'py, T: Element>(
+    py: Python<'py>,
+    data: &[u8],
+    mut arr: PyReadwriteArrayDyn<'py, T>,
+    data_type: JxlDataType,
+) -> PyResult<Metadata> {
+    let (h, w, c) = extract_dims(arr.shape())?;
+    let mut array_view = arr.as_array_mut();
+    if !array_view.is_standard_layout() {
+        return Err(PyRuntimeError::new_err(
+            "Array must be C-contiguous. Use numpy.ascontiguousarray().",
+        ));
+    }
+    let out_byte_len = array_view.len() * std::mem::size_of::<T>();
+    let out_ptr_val = array_view.as_mut_ptr() as usize;
+
+    py.detach(move || {
+        let out_ptr = out_ptr_val as *mut c_void;
+        decode_jxl_into(data, out_ptr, out_byte_len, data_type, c, w, h)
+    })
+    .map_err(PyRuntimeError::new_err)
 }
 
 fn extract_dims(shape: &[usize]) -> PyResult<(u32, u32, u32)> {

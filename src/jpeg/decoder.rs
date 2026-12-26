@@ -110,11 +110,7 @@ pub fn jpeg_decode_to_numpy<'py>(
     let w = result.info.width as usize;
     let c = result.info.num_channels as usize;
 
-    let shape = if c == 1 {
-        ndarray::IxDyn(&[h, w, 1])
-    } else {
-        ndarray::IxDyn(&[h, w, c])
-    };
+    let shape = ndarray::IxDyn(&[h, w, c]);
 
     let array = ndarray::Array::from_shape_vec(shape, result.pixels)
         .map_err(|e| PyRuntimeError::new_err(format!("Failed to reshape pixels: {e}")))?;

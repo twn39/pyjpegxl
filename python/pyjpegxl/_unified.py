@@ -74,10 +74,10 @@ def imwrite(
         image: NumPy array representing image pixels (H, W) or (H, W, C).
         format: Optional format specification ('jxl' or 'jpeg').
         quality: Compression quality. For JXL, 0.0=lossless, <=15 Butteraugli distance,
-            >15 standard percentage. For JPEG, integer 1-100 (default 90).
+            >15 standard percentage. For JPEG, integer 1-100 (default 95).
         lossless: Lossless compression (for JXL). Default is False.
         speed: Compression effort for JXL.
-        **kwargs: Additional metadata parameters (exif, icc, xmp).
+        **kwargs: Additional metadata parameters (exif, icc, xmp, intensity_target).
 
     Raises:
         ValueError: If format cannot be determined or is unsupported.
@@ -93,6 +93,9 @@ def imwrite(
         else:
             raise ValueError("Must explicitly specify 'format' when writing to a stream")
 
+    if not image.flags["C_CONTIGUOUS"]:
+        image = np.ascontiguousarray(image)
+
     if fmt == "jxl":
         jxl_quality = quality if quality is not None else (0.0 if lossless else 1.0)
         encoded = encode_from_numpy(
@@ -103,9 +106,10 @@ def imwrite(
             exif=kwargs.get("exif"),
             xmp=kwargs.get("xmp"),
             icc=kwargs.get("icc"),
+            intensity_target=kwargs.get("intensity_target"),
         )
     elif fmt in ("jpeg", "jpg"):
-        jpeg_quality = int(quality) if quality is not None else 90
+        jpeg_quality = int(quality) if quality is not None else 95
         encoded = jpeg_encode_from_numpy(
             image,
             quality=jpeg_quality,

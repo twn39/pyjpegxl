@@ -9,8 +9,14 @@ from collections.abc import Sequence
 import numpy as np
 
 from pyjpegxl._io import jpeg_file_to_jxl, jxl_file_to_jpeg
-from pyjpegxl._pyjpegxl import JpegInfo, Metadata
+from pyjpegxl._pyjpegxl import JpegInfo, Metadata, _set_local_num_threads
 from pyjpegxl._unified import imread
+
+
+def _bounded_workers(max_workers: int | None) -> int:
+    if max_workers is not None:
+        return max(1, max_workers)
+    return os.cpu_count() or 1
 
 
 def read_batch(
@@ -23,7 +29,7 @@ def read_batch(
     """Batch-decode a sequence of image paths or bytes using a worker thread pool.
 
     Leverages pyjpegxl's internal GIL-release to achieve true multi-core parallel
-    decoding throughput across images.
+    decoding throughput across images without nested thread-pool oversubscription.
 
     Args:
         sources: Sequence of image file paths or raw bytes.
@@ -34,11 +40,19 @@ def read_batch(
     Returns:
         List of (Metadata | JpegInfo, ndarray) tuples matching the input order.
     """
+    workers = _bounded_workers(max_workers)
+    single_inner = workers > 1
 
     def _read_one(src: str | os.PathLike | bytes) -> tuple[Metadata | JpegInfo, np.ndarray]:
-        return imread(src, dtype=dtype, channels=channels)
+        if not single_inner:
+            return imread(src, dtype=dtype, channels=channels)
+        prev = _set_local_num_threads(1)
+        try:
+            return imread(src, dtype=dtype, channels=channels)
+        finally:
+            _set_local_num_threads(prev)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         return list(executor.map(_read_one, sources))
 
 
@@ -70,16 +84,23 @@ def transcode_batch(
     ext = ".jxl" if fmt == "jxl" else ".jpg"
     out_dir_path = os.fspath(output_dir)
     os.makedirs(out_dir_path, exist_ok=True)
+    workers = _bounded_workers(max_workers)
+    single_inner = workers > 1
 
     def _transcode_one(src: str | os.PathLike) -> str:
         src_path = os.fspath(src)
         base_name = os.path.splitext(os.path.basename(src_path))[0]
         dst_path = os.path.join(out_dir_path, base_name + ext)
-        if fmt == "jxl":
-            jpeg_file_to_jxl(src_path, dst_path)
-        else:
-            jxl_file_to_jpeg(src_path, dst_path)
+        prev = _set_local_num_threads(1) if single_inner else None
+        try:
+            if fmt == "jxl":
+                jpeg_file_to_jxl(src_path, dst_path)
+            else:
+                jxl_file_to_jpeg(src_path, dst_path)
+        finally:
+            if single_inner:
+                _set_local_num_threads(prev)
         return dst_path
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         return list(executor.map(_transcode_one, sources))

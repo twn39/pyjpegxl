@@ -6,7 +6,13 @@ from typing import Any
 
 import numpy as np
 
-from pyjpegxl._pyjpegxl import EncoderSpeed, decode_to_numpy, encode_from_numpy, probe
+from pyjpegxl._pyjpegxl import (
+    EncoderSpeed,
+    decode_to_numpy,
+    encode_from_numpy,
+    jpeg_decode_to_numpy,
+    probe,
+)
 from pyjpegxl._sniff import sniff_bytes
 
 
@@ -22,6 +28,20 @@ def _check_pillow() -> Any:
         ) from e
 
 
+def _decode_raw_bytes(raw: bytes) -> tuple[Any, np.ndarray]:
+    fmt = sniff_bytes(raw[:32])
+    if fmt == "jxl":
+        return decode_to_numpy(raw)
+    if fmt == "jpeg":
+        return jpeg_decode_to_numpy(raw)
+    raise ValueError("Unsupported or corrupted image format: neither JPEG nor JPEG XL magic header found")
+
+
+def _downscale_to_uint8(arr: np.ndarray) -> np.ndarray:
+    scale = 65535.0 if arr.dtype == np.uint16 else 1.0
+    return (arr.astype(np.float32) / scale * 255.0).clip(0, 255).astype(np.uint8)
+
+
 def to_pil(
     image_or_array: np.ndarray | bytes,
     metadata: Any = None,
@@ -30,12 +50,12 @@ def to_pil(
 ) -> Any:
     """Convert decoded NumPy array or raw image bytes to a PIL.Image.Image instance.
 
-    Automatically handles channel mappings (L, RGB, RGBA, I;16, F) and preserves
-    ICC profile and EXIF metadata in `pil_img.info`.
+    Automatically handles channel mappings (L, LA, RGB, RGBA, I;16, F) and preserves
+    ICC profile, EXIF, and XMP metadata in `pil_img.info`.
 
     Args:
         image_or_array: Decoded NumPy array of shape (H, W) or (H, W, C), or raw JXL/JPEG bytes.
-        metadata: Optional Metadata or JpegInfo instance containing ICC and EXIF info.
+        metadata: Optional Metadata or JpegInfo instance containing ICC, EXIF, and XMP info.
         preserve_hdr: Whether to keep high-bit-depth modes where Pillow supports them.
 
     Returns:
@@ -44,9 +64,7 @@ def to_pil(
     Image = _check_pillow()
 
     if isinstance(image_or_array, (bytes, bytearray, memoryview)):
-        from pyjpegxl._unified import imread
-
-        metadata, arr = imread(bytes(image_or_array))
+        metadata, arr = _decode_raw_bytes(bytes(image_or_array))
     else:
         arr = np.ascontiguousarray(image_or_array)
 
@@ -57,30 +75,13 @@ def to_pil(
     if ndim == 2 or (ndim == 3 and shape[2] == 1):
         if ndim == 3:
             arr = arr.squeeze(2)
-        if dtype == np.uint8:
-            pass
-        elif dtype == np.uint16 and preserve_hdr:
-            pass
-        elif dtype == np.float32 and preserve_hdr:
-            pass
-        else:
-            arr = (arr.astype(np.float32) / (65535.0 if dtype == np.uint16 else 1.0) * 255.0).astype(np.uint8)
+        if dtype != np.uint8 and not (preserve_hdr and dtype in (np.uint16, np.float32)):
+            arr = _downscale_to_uint8(arr)
     elif ndim == 3:
         channels = shape[2]
-        if channels == 3:
+        if channels in (2, 3, 4):
             if dtype != np.uint8:
-                arr = (
-                    (arr.astype(np.float32) / (65535.0 if dtype == np.uint16 else 1.0) * 255.0)
-                    .clip(0, 255)
-                    .astype(np.uint8)
-                )
-        elif channels == 4:
-            if dtype != np.uint8:
-                arr = (
-                    (arr.astype(np.float32) / (65535.0 if dtype == np.uint16 else 1.0) * 255.0)
-                    .clip(0, 255)
-                    .astype(np.uint8)
-                )
+                arr = _downscale_to_uint8(arr)
         else:
             raise ValueError(f"Unsupported channel count for PIL conversion: {channels}")
     else:
@@ -88,7 +89,6 @@ def to_pil(
 
     pil_img = Image.fromarray(arr)
 
-    # Attach ICC profile and EXIF to pil_img.info
     if metadata is not None:
         icc = getattr(metadata, "icc", None)
         if icc:
@@ -96,6 +96,9 @@ def to_pil(
         exif = getattr(metadata, "exif", None)
         if exif:
             pil_img.info["exif"] = exif
+        xmp = getattr(metadata, "xmp", None)
+        if xmp:
+            pil_img.info["xmp"] = xmp
 
     return pil_img
 
@@ -114,6 +117,7 @@ def from_pil(image: Any) -> tuple[np.ndarray, dict[str, Any]]:
     meta = {
         "icc": image.info.get("icc_profile"),
         "exif": image.info.get("exif"),
+        "xmp": image.info.get("xmp"),
     }
     return arr, meta
 
@@ -131,7 +135,9 @@ def _save(im: Any, fp: Any, filename: str | None = None) -> None:
     lossless = params.get("lossless", False)
     speed = params.get("speed", EncoderSpeed.Squirrel)
     exif = params.get("exif", meta.get("exif"))
+    xmp = params.get("xmp", meta.get("xmp"))
     icc = params.get("icc_profile", meta.get("icc"))
+    intensity_target = params.get("intensity_target")
 
     encoded = encode_from_numpy(
         arr,
@@ -139,7 +145,9 @@ def _save(im: Any, fp: Any, filename: str | None = None) -> None:
         lossless=lossless,
         speed=speed,
         exif=exif,
+        xmp=xmp,
         icc=icc,
+        intensity_target=intensity_target,
     )
     fp.write(encoded)
 
@@ -167,36 +175,30 @@ def register() -> None:
 
         def _open(self) -> None:
             raw_data = self.fp.read()
-            # Fast probe
             meta = probe(raw_data)
             self._size = (meta.width, meta.height)
             total_channels = meta.num_color_channels + (1 if meta.has_alpha else 0)
-            if total_channels == 1:
-                self._mode = "L"
-            elif total_channels == 3:
-                self._mode = "RGB"
-            elif total_channels == 4:
-                self._mode = "RGBA"
-            else:
-                self._mode = "RGB"
+            self._mode = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}.get(total_channels, "RGB")
 
             if meta.icc:
                 self.info["icc_profile"] = meta.icc
             if meta.exif:
                 self.info["exif"] = meta.exif
+            if meta.xmp:
+                self.info["xmp"] = meta.xmp
 
-            # Decode pixel array
-            _, arr = decode_to_numpy(raw_data, dtype="uint8")
-            self._arr = arr
+            # Defer full pixel decoding until load() is invoked.
+            self._raw_data: bytes | None = raw_data
+            self.tile = []
 
         def load(self) -> Any:
-            if getattr(self, "_arr", None) is not None:
-                arr = self._arr
+            if getattr(self, "_raw_data", None) is not None:
+                raw_data = self._raw_data
+                self._raw_data = None
+                _, arr = decode_to_numpy(raw_data, dtype="uint8")
                 if arr.ndim == 3 and arr.shape[2] == 1:
                     arr = arr.squeeze(2)
-                img = Image.fromarray(arr)
-                self.im = img.im
-                self._arr = None
+                self.im = Image.fromarray(arr).im
             return super().load()
 
     Image.register_open(JxlImageFile.format, JxlImageFile, _accept)

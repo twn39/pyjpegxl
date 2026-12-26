@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import os
+import struct
 import sys
 import unittest.mock
 
@@ -560,3 +562,124 @@ class TestBatchPipeline:
 
         with pytest.raises(ValueError, match="Unsupported target format"):
             transcode_batch([jpg1], out_dir, target_format="gif")
+
+    def test_batch_default_and_single_worker_preserves_global_threads(self, tmp_path, sample_jxl_bytes):
+        orig_threads = pyjpegxl.get_num_threads()
+        res_single = read_batch([sample_jxl_bytes], max_workers=1)
+        assert len(res_single) == 1
+        res_default = read_batch([sample_jxl_bytes])
+        assert len(res_default) == 1
+        assert pyjpegxl.get_num_threads() == orig_threads
+
+
+class TestArchitectureHardening:
+    def test_imwrite_non_contiguous_and_intensity_target(self, tmp_path, sample_rgb_image):
+        cropped = sample_rgb_image[::2, ::2, :]
+        assert not cropped.flags["C_CONTIGUOUS"]
+
+        jxl_path = tmp_path / "cropped.jxl"
+        imwrite(jxl_path, cropped, quality=1.0, intensity_target=1000.0)
+        meta = probe_image(jxl_path)
+        assert (meta.width, meta.height) == (32, 32)
+        assert meta.intensity_target == pytest.approx(1000.0, rel=1e-2)
+
+        jpg_path = tmp_path / "cropped.jpg"
+        imwrite(jpg_path, cropped)
+        info = probe_image(jpg_path)
+        assert (info.width, info.height) == (32, 32)
+
+    def test_pillow_lazy_decoding_la_and_xmp(self, tmp_path, sample_jxl_bytes, sample_jpeg_bytes):
+        pyjpegxl.pillow.register()
+        jxl_file = tmp_path / "lazy.jxl"
+        jxl_file.write_bytes(sample_jxl_bytes)
+
+        with unittest.mock.patch(
+            "pyjpegxl.pillow.decode_to_numpy", wraps=pyjpegxl.pillow.decode_to_numpy
+        ) as spy_decode:
+            with Image.open(jxl_file) as img:
+                assert img.size == (64, 64)
+                assert img.mode == "RGB"
+                assert spy_decode.call_count == 0
+                img.load()
+                assert spy_decode.call_count == 1
+                img.load()
+                assert spy_decode.call_count == 1
+
+        # 2-channel LA + XMP + intensity_target roundtrip via Pillow
+        la_arr = np.zeros((16, 16, 2), dtype=np.uint8)
+        la_arr[:, :, 0] = 120
+        la_arr[:, :, 1] = 255
+        pil_la = to_pil(la_arr)
+        assert pil_la.mode == "LA"
+
+        la_path = tmp_path / "la_xmp.jxl"
+        xmp_payload = b"<x:xmpmeta>test</x:xmpmeta>"
+        pil_la.save(la_path, "JXL", lossless=True, xmp=xmp_payload, intensity_target=500.0)
+
+        with Image.open(la_path) as opened_la:
+            assert opened_la.mode == "LA"
+            assert opened_la.info.get("xmp") == xmp_payload
+            opened_la.load()
+            arr_back, meta_back = from_pil(opened_la)
+            assert arr_back.shape == (16, 16, 2)
+            assert meta_back["xmp"] == xmp_payload
+
+        # to_pil with JPEG bytes, XMP metadata, and invalid bytes
+        pil_from_jpeg = to_pil(sample_jpeg_bytes)
+        assert pil_from_jpeg.size == (64, 64)
+
+        class DummyXmp:
+            icc = None
+            exif = None
+            xmp = xmp_payload
+
+        pil_xmp = to_pil(la_arr, metadata=DummyXmp())
+        assert pil_xmp.info.get("xmp") == xmp_payload
+
+        with pytest.raises(ValueError, match="Unsupported or corrupted image format"):
+            to_pil(b"not_an_image_at_all")
+
+    def test_torch_to_tensor_jpeg_and_invalid_bytes(self, sample_jpeg_bytes):
+        mock_torch = unittest.mock.MagicMock()
+        mock_torch.from_numpy.side_effect = lambda arr: arr
+        with unittest.mock.patch("pyjpegxl.torch._check_torch", return_value=mock_torch):
+            arr = to_tensor(sample_jpeg_bytes)
+            assert arr.shape == (64, 64, 3)
+            with pytest.raises(ValueError, match="Unsupported or corrupted image format"):
+                to_tensor(b"not_an_image_at_all")
+
+    def test_probe_open_ended_eof_exif_box(self, sample_rgb_image):
+        # Construct an ISOBMFF JXL container whose trailing Exif box has size == 0 (extends to EOF)
+        bare_jxl = pyjpegxl.encode_from_numpy(sample_rgb_image, quality=1.0)
+        assert bare_jxl.startswith(b"\xff\x0a")
+        sig_box = b"\x00\x00\x00\x0cJXL \r\n\x87\n"
+        ftyp_body = b"jxl \x00\x00\x00\x00jxl "
+        ftyp_box = struct.pack(">I4s", 8 + len(ftyp_body), b"ftyp") + ftyp_body
+        jxlc_box = struct.pack(">I4s", 8 + len(bare_jxl), b"jxlc") + bare_jxl
+        exif_payload = b"\x00\x00\x00\x00MM\x00*EOF_EXIF_PAYLOAD"
+        eof_exif_box = struct.pack(">I4s", 0, b"Exif") + exif_payload
+        container = sig_box + ftyp_box + jxlc_box + eof_exif_box
+
+        meta = pyjpegxl.probe(container)
+        assert (meta.width, meta.height) == (64, 64)
+        assert meta.exif == exif_payload
+
+    def test_async_signature_parity(self):
+        import pyjpegxl._async as async_mod
+
+        async_names = [n for n in dir(async_mod) if n.startswith("async_")]
+        assert len(async_names) == 28
+        for async_name in async_names:
+            sync_name = async_name.removeprefix("async_")
+            async_fn = getattr(async_mod, async_name)
+            sync_fn = getattr(pyjpegxl, sync_name)
+            async_params = list(inspect.signature(async_fn).parameters.values())
+            sync_params = list(inspect.signature(sync_fn).parameters.values())
+            assert [(p.name, p.kind) for p in async_params] == [(p.name, p.kind) for p in sync_params], (
+                f"Parameter drift between {async_name} and {sync_name}"
+            )
+            for ap, sp in zip(async_params, sync_params, strict=True):
+                if sp.default is Ellipsis:
+                    assert ap.default is not inspect.Parameter.empty, f"Missing default for {async_name}.{ap.name}"
+                else:
+                    assert ap.default == sp.default, f"Default drift for {async_name}.{ap.name}"
