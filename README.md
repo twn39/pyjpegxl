@@ -14,13 +14,13 @@ Python bindings for **JPEG XL** and **JPEG** encoding/decoding, powered by [libj
 **Features**:
 - **JPEG XL + JPEG**: Full encode/decode/file I/O for both formats in one package.
 - **Unified Polymorphic I/O & Sniffing**: `imread`, `imwrite`, and `probe_image` auto-detect formats (JXL container, JXL codestream, or JPEG). Seamlessly handles file paths, raw bytes, and non-seekable streams (`PrefixedStream`).
-- **Pillow (PIL.Image) Deep Bridge & Plugin**: `to_pil()` and `from_pil()` zero-copy conversions with full ICC/EXIF metadata preservation. Built-in Pillow ImageFile plugin with automatic `entry_points` registration (`Image.open("pic.jxl")`).
-- **PyTorch Tensor Zero-Copy & DataLoader Acceleration**: `to_tensor()` and `from_tensor()` preserving contiguous HWC memory layout; `decode_into_tensor()` enables zero-allocation in-place decoding into Pinned Memory or cross-process shared memory tensors.
-- **High-Throughput Batch Pipeline**: `read_batch()` and `transcode_batch()` multi-threaded pipelines releasing the Python GIL for near-linear CPU core scaling.
+- **Pillow (PIL.Image) Deep Bridge & Plugin**: `to_pil()` and `from_pil()` zero-copy conversions with ICC/EXIF/XMP/`jxl_boxes` preservation and `LA` grayscale-alpha support. Built-in Pillow ImageFile plugin with lazy decoding, `effort` (`1..9`) alias, and automatic `entry_points` registration (`Image.open("pic.jxl")`).
+- **PyTorch Tensor Zero-Copy & DataLoader Acceleration**: `to_tensor()` and `from_tensor(layout=...)` preserving contiguous HWC memory layout; `decode_into_tensor()` enables zero-allocation in-place decoding into Pinned Memory or cross-process shared memory tensors.
+- **High-Throughput Batch Pipeline & Adaptive Concurrency**: `read_batch()` and `transcode_batch()` multi-threaded pipelines releasing the Python GIL, backed by `JxlResizableParallelRunner` with automatic active-call core budgeting to prevent thread oversubscription.
 - **Adaptive Quality Control**: Supports both Butteraugli distance (`<=15.0`, 0=lossless) and standard percentage quality (`>15.0`, e.g., 90, 95).
 - **High Bit Depth & HDR**: Full support for 8-bit (`uint8`), 16-bit (`uint16`), and 32-bit floating point (`float32`) pixels with HDR peak brightness (`intensity_target`).
-- **Color Profiles & Metadata**: Preserves and embeds ICC color profiles, EXIF, and XMP metadata blocks.
-- **Fast Metadata Probing**: Sub-millisecond inspection (`probe`, `probe_file`, `probe_image`) with zero pixel buffer allocation.
+- **Color Profiles, Metadata & JUMBF**: Embeds standard codestream ICC profiles, EXIF, XMP, arbitrary custom ISOBMFF `boxes` (with optional Brotli compression), and ISO/IEC 19566-5 JUMBF helpers (`pack_jumbf` / `unpack_jumbf`) for custom strings, JSON, embeddings, and C2PA payloads.
+- **Fast Safe Metadata Probing**: Sub-millisecond inspection (`probe`, `probe_file`, `jpeg_probe_file`, `probe_image`) using safe Seek box-walking and SOS-bounded chunked reads (no `mmap`, zero pixel buffer allocation).
 - **Zero-Allocation In-Place Decoding**: Decode directly into preallocated NumPy arrays (`decode_into`, `read_into`), eliminating buffer copying overhead.
 - **Lossless Transcoding**: Reversibly transcode JPEGs into 20% smaller JXLs, and losslessly reconstruct the exact original JPEG bit-for-bit.
 - **PEP 561 Compliant**: Bundled `py.typed` marker and comprehensive `.pyi` type stubs.
@@ -77,20 +77,20 @@ info = pyjpegxl.probe_image("unknown_file")
 
 ### Pillow (PIL.Image) Integration & Plugin
 
-Zero-copy bridge with full color profile (ICC) and EXIF preservation:
+Zero-copy bridge with lazy decoding, `LA` grayscale-alpha support, and full ICC, EXIF, XMP, and custom JXL box (`jxl_boxes`) preservation:
 
 ```python
 from PIL import Image
 import pyjpegxl
 
 # 1. Native Pillow Plugin (works automatically via entry points)
-# Directly open and save JXL images with standard Pillow!
+# Directly open (lazily decoded on .load()) and save JXL images with standard Pillow!
 img = Image.open("photo.jxl")
-img.save("output.jxl", "JXL", quality=1.0)
+img.save("output.jxl", "JXL", quality=1.0, effort=7)
 
 # 2. Direct zero-copy bridge
 meta, arr = pyjpegxl.imread("photo.jxl")
-pil_img = pyjpegxl.to_pil(arr, metadata=meta)  # Attaches ICC & EXIF
+pil_img = pyjpegxl.to_pil(arr, metadata=meta)  # Attaches ICC, EXIF, XMP & jxl_boxes
 
 # Extract C-contiguous NumPy array and metadata dict from PIL
 arr, meta_dict = pyjpegxl.from_pil(pil_img)
@@ -180,7 +180,7 @@ hdr_jxl = pyjpegxl.encode_from_numpy(hdr_arr, intensity_target=1000.0)  # 1000 n
 
 ### Fast Lightweight Metadata Probing
 
-Inspect dimensions, bit depth, channels, HDR brightness, and metadata in **sub-millisecond** time with **zero pixel buffer allocation**:
+Inspect dimensions, bit depth, channels, orientation, HDR brightness, ICC/EXIF/XMP, and custom ISOBMFF boxes in **sub-millisecond** time with **zero pixel buffer allocation**. `probe_file()` walks JXL container boxes via safe `Seek` (skipping `jxlc`/`jxlp` pixel payloads) and `jpeg_probe_file()` reads JPEG markers up to `SOS` without `mmap`:
 
 ```python
 import pyjpegxl
@@ -189,8 +189,9 @@ import pyjpegxl
 meta = pyjpegxl.probe(jxl_bytes)
 print(meta.width, meta.height, meta.bits_per_sample, meta.intensity_target)
 
-# Probe file without reading pixel payload
+# Probe multi-MB files without reading pixel payloads (~0.02–0.10 ms)
 meta = pyjpegxl.probe_file("large_image.jxl")
+info = pyjpegxl.jpeg_probe_file("large_photo.jpg")
 ```
 
 ### Zero-Allocation In-Place Decoding
@@ -233,45 +234,63 @@ pyjpegxl.write(
 )
 ```
 
-### Color Profiles (ICC) & Metadata (EXIF/XMP)
+### Color Profiles (ICC), Metadata (EXIF/XMP) & Custom Boxes / JUMBF
 
-Preserve, extract, or embed color profiles and metadata:
+Preserve, extract, or embed standard codestream ICC profiles, EXIF, XMP, arbitrary custom ISOBMFF boxes, and standard ISO/IEC 19566-5 JUMBF boxes (interoperable with `exiftool -jumbf:all` and C2PA):
 
 ```python
 import pyjpegxl
 
-# Read and extract ICC profile / EXIF
+# Read and extract ICC profile, EXIF, XMP, and custom boxes
 meta, arr = pyjpegxl.read_to_numpy("photo.jxl")
 icc_bytes = meta.icc  # raw ICC profile bytes (or None)
 exif_bytes = meta.exif  # raw EXIF bytes (or None)
+xmp_bytes = meta.xmp  # raw XMP bytes (or None)
 
-# Encode with custom ICC and EXIF metadata
+# Pack strings, structured JSON, or binary blobs (e.g. embeddings) as JUMBF ('jumb') boxes
+boxes = [
+    pyjpegxl.pack_jumbf("caption", "Sunset over Mt. Fuji"),
+    pyjpegxl.pack_jumbf("workflow", {"model": "flux", "steps": 30, "cfg": 7.5}),
+    pyjpegxl.pack_jumbf("clip_embedding", b"\x00\x01\x02\x03"),
+    # Or pass a raw 4-char ISOBMFF box: (fourcc, data) or (fourcc, data, compress)
+    ("cstm", b"raw custom payload", True),  # Optional Brotli ('brob') compression
+]
+
+# Encode with standard ICC, EXIF, XMP, and custom boxes
 pyjpegxl.write_from_numpy(
     "tagged.jxl",
     arr,
     icc=icc_bytes,
     exif=exif_bytes,
+    xmp=xmp_bytes,
+    boxes=boxes,
 )
+
+# Inspect custom boxes without decoding pixels
+probed = pyjpegxl.probe_file("tagged.jxl")
+for box_type, payload in probed.boxes:
+    if box_type == "jumb":
+        label, value, content_type = pyjpegxl.unpack_jumbf(payload)
+        print(label, content_type, value)
 ```
 
 ### Concurrency & Thread Pool Control
 
-Control the internal multi-threading runner to prevent CPU oversubscription in worker pools:
+In auto mode (`0`, the default), `pyjpegxl` uses `libjxl`'s `JxlResizableParallelRunner` with active-call core budgeting to automatically divide inner threads across concurrent calls — preventing thread explosion inside `ThreadPoolExecutor` or `asyncio.gather()` without manual tuning. You can still pin an explicit thread count when needed:
 
 ```python
 import pyjpegxl
 
-# Get current setting (0 = auto-detect logical CPUs)
+# Get current setting (0 = auto-detect with adaptive concurrency budgeting)
 print(pyjpegxl.get_num_threads())
 
 # Set to pure single-threaded execution (bypasses runner, 0 thread overhead)
-# Ideal when running inside concurrent.futures.ThreadPoolExecutor or Gunicorn
 pyjpegxl.set_num_threads(1)
 
-# Set to specific thread count
+# Set to a fixed thread count
 pyjpegxl.set_num_threads(4)
 
-# Reset back to auto
+# Reset back to adaptive auto mode
 pyjpegxl.set_num_threads(0)
 ```
 
@@ -344,43 +363,41 @@ pyjpegxl.jxl_file_to_jpeg("smaller_version.jxl", "restored_photo.jpg")
 
 ## Concurrency and Performance
 
-`pyjpegxl` natively releases the Global Interpreter Lock (GIL) and engages `ThreadsRunner` from `libjxl`. If you use `concurrent.futures.ThreadPoolExecutor` or `asyncio.gather()`, multiple images will encode and decode in parallel without blocking the main Python thread.
+`pyjpegxl` natively releases the Global Interpreter Lock (GIL) and uses `JxlResizableParallelRunner` from `libjxl` with adaptive active-call core budgeting (`suggested.min(total_cores / active).max(1)` in auto mode), plus per-thread `libjpeg-turbo` handle reuse. When using `concurrent.futures.ThreadPoolExecutor` or `asyncio.gather()`, multiple images encode and decode in parallel without blocking the main Python thread or oversubscribing CPU cores.
 
 ### Benchmarks & Competitor Comparison
 
 Comprehensive benchmarks run on Apple Silicon (10 Cores), Python 3.12, evaluating real-world 1440×960 RGB images across **`pyjpegxl`**, **`pylibjxl` (v0.5.0)**, and **`pillow-jxl-plugin` (v1.3.8) / `Pillow`**.
 
-> **Fairness & Methodology**: All libraries were tested under strictly matched CPU thread counts (10 worker threads) and identical compression effort tiers. Every benchmark performs warmup iterations to eliminate JIT/cold-cache bias and reports median (P50) latencies alongside industry-standard **MP/s** (Megapixels/second) throughput and Python heap allocation.
+> **Fairness & Methodology**: All libraries were tested under strictly matched CPU thread counts (10 worker threads) and matched compression effort tiers. Every benchmark performs warmup iterations to eliminate JIT/cold-cache bias and reports median (P50) latencies alongside industry-standard **MP/s** (Megapixels/second) throughput and Python heap allocation.
 
 #### 1. JPEG XL Codec Comparison (1440×960 RGB, 10 Threads)
 
 | Benchmark Scenario | `pyjpegxl` (Rust) | `pylibjxl` (C++) | `pillow-jxl` (Python/C) | Best Performer |
 | :--- | :---: | :---: | :---: | :---: |
-| **Decode to NumPy** | **42.90 ms** (32.2 MP/s) | 44.76 ms (30.9 MP/s) | 46.56 ms (29.7 MP/s) | 🏆 **`pyjpegxl`** |
-| **Zero-Allocation Decode (`decode_into`)** | **41.93 ms** (33.0 MP/s) | 44.20 ms (with `out`) | *Unsupported* | 🏆 **`pyjpegxl`** |
+| **Decode to NumPy** | **41.72 ms** (33.1 MP/s) | 43.88 ms (31.5 MP/s) | 44.44 ms (31.1 MP/s) | 🏆 **`pyjpegxl`** |
 | **Decode Peak Python Heap** | **0.00 MB** | **0.00 MB** | 11.88 MB | 🏆 **`pyjpegxl` & `pylibjxl`** |
-| **Lossless Encode (Fastest, Effort=1)** | **2.01 ms** (688 MP/s) | **1.52 ms** (910 MP/s) | 3.83 ms (361 MP/s) | ⚡ **Microsecond-Tier** |
-| **Lossless Encode (High, Effort=6/7)** | **289.17 ms** (eff=6) | 2,112.34 ms (eff=7) | 302.64 ms (eff=7) | 🏆 **`pyjpegxl`** |
-| **Metadata Probing (`probe`)** | **49 μs** (0.049 ms) | **16 μs** (0.016 ms) | ~1,500 μs (requires open) | ⚡ **Sub-0.1ms** |
+| **Lossless Encode (Fastest, Effort=1)** | **2.14 ms** (645.4 MP/s) | **1.65 ms** (835.4 MP/s) | *N/A* | ⚡ **~2 ms Tier** |
+| **Lossless Encode (Default/High, Effort=6/7)** | **301.72 ms** (eff=6) | 2,229.51 ms (eff=7) | **294.47 ms** (lossless) | 🤝 **Parity (~300 ms)** |
+| **Metadata Probing (`probe`)** | **~50 μs** (0.05 ms) | **~16 μs** (0.016 ms) | ~1,500 μs (requires open) | ⚡ **Sub-0.1ms** |
 
 #### 2. JPEG Codec Comparison (1440×960 RGB)
 
 | Operation | `pyjpegxl` (TurboJPEG) | `pylibjxl` (libjpeg-turbo) | `Pillow` | Best Performer |
 | :--- | :---: | :---: | :---: | :---: |
-| **JPEG Decode to NumPy** | 17.73 ms (78.0 MP/s) | **17.16 ms** (80.5 MP/s) | 18.53 ms (74.7 MP/s) | 🤝 Parity (~17.5 ms) |
-| **JPEG Zero-Alloc Decode (`jpeg_decode_into`)** | **17.20 ms** (80.3 MP/s) | 17.15 ms | *Unsupported* | 🏆 **`pyjpegxl` & `pylibjxl`** |
-| **JPEG Encode (Quality 95)** | **4.38 ms** (315.6 MP/s) | 6.01 ms (230.1 MP/s) | 5.27 ms (262.4 MP/s) | 🏆 **`pyjpegxl` (20-28% faster)** |
-| **JPEG Marker Probe (Exif & ICC)** | **10 μs** (0.010 ms) | ~17,000 μs (full decode) | ~1,200 μs | 🏆 **`pyjpegxl` (Pure Rust)** |
+| **JPEG Decode to NumPy** | **17.48 ms** (79.1 MP/s) | 17.73 ms (78.0 MP/s) | 19.07 ms (72.5 MP/s) | 🏆 **`pyjpegxl`** |
+| **JPEG Zero-Alloc Decode (`jpeg_decode_into`)** | **17.70 ms** (78.1 MP/s) | ~17.7 ms | *Unsupported* | 🏆 **`pyjpegxl` & `pylibjxl`** |
+| **JPEG Encode (Quality 95)** | **4.39 ms** (314.7 MP/s) | 6.05 ms (228.3 MP/s) | 5.49 ms (251.8 MP/s) | 🏆 **`pyjpegxl` (20-27% faster)** |
+| **JPEG Marker Probe (`jpeg_probe`, Exif & ICC)** | **<10 μs** (0.00–0.01 ms) | ~17,000 μs (full decode) | ~1,200 μs | 🏆 **`pyjpegxl` (Pure Rust)** |
 
-#### 3. Concurrency & Multi-Threaded Batch Scaling (8 Images Batch)
+#### 3. Concurrency & Multi-Threaded Batch Scaling (8 Images Batch, 1440×960 RGB)
 
-`pyjpegxl` releases the GIL and provides thread-safe isolated runner instances (TLS), delivering near-linear throughput scaling when processing batches in parallel:
+With adaptive `JxlResizableParallelRunner` budgeting, even a single Python thread already saturates available cores for JXL decoding without degrading under multi-threaded fan-out, while JPEG decoding scales nearly linearly across worker threads:
 
-| Threads | Batch Time | Speedup | Aggregate Throughput |
-| :---: | :---: | :---: | :---: |
-| **1 Thread** | 2,274 ms | 1.00× | 4.9 MP/s (14.6 Raw MB/s) |
-| **2 Threads** | 1,309 ms | 1.74× | 8.4 MP/s (25.3 Raw MB/s) |
-| **4 Threads** | 864 ms | **2.63×** | **12.8 MP/s (38.4 Raw MB/s)** |
+| Codec | 1 Worker Thread | 2 Worker Threads | 4 Worker Threads | Peak Throughput |
+| :--- | :---: | :---: | :---: | :---: |
+| **JXL Decode (8 imgs)** | 342.71 ms (32.3 MP/s) | **298.42 ms** (37.1 MP/s) | 308.99 ms (35.8 MP/s) | **37.1 MP/s** (111.2 Raw MB/s) |
+| **JPEG Decode (8 imgs)** | 142.46 ms (77.6 MP/s) | 72.61 ms (152.3 MP/s, 1.96×) | **37.68 ms** (293.5 MP/s, **3.78×**) | **293.5 MP/s** (880.6 Raw MB/s) |
 
 #### Reproducing the Benchmarks
 
@@ -402,22 +419,28 @@ uv run python -m tests.test_benchmark --category concurrency
 
 ### Unified Polymorphic I/O & Sniffing
 - `imread(source, *, dtype=None, channels=None) -> tuple[Metadata | JpegInfo, np.ndarray]`: Auto-detects format from path, bytes, or stream.
-- `imwrite(dest, image, *, format=None, quality=None, lossless=False, speed=EncoderSpeed.Squirrel, **kwargs) -> None`: Auto-infers format or saves to JXL/JPEG.
+- `imwrite(dest, image, *, format=None, quality=None, lossless=False, speed=EncoderSpeed.Squirrel, **kwargs) -> None`: Auto-infers format or saves to JXL/JPEG (supports `exif`, `xmp`, `icc`, `intensity_target`, `boxes` for JXL).
 - `probe_image(source) -> Metadata | JpegInfo`: Sub-millisecond metadata inspection for any supported format.
 - `sniff_bytes(header: bytes) -> "jpeg" | "jxl" | "unknown"`
 - `sniff_stream(stream) -> tuple[format, usable_stream]`: Safe peek/stream wrapping.
+- `sniff_source(source) -> tuple[format, raw_bytes]`: Detects format and reads bytes from path, bytes, or stream.
 - `PrefixedStream`: Transparent wrapper for non-seekable binary streams.
 
 ### Ecosystem Bridges: Pillow & PyTorch
-- `to_pil(image_or_array, metadata=None, *, preserve_hdr=True) -> PIL.Image.Image`: Zero-copy PIL conversion with ICC & EXIF preservation.
-- `from_pil(image) -> tuple[np.ndarray, dict]`: Extracts C-contiguous NumPy array and metadata dict.
+- `to_pil(image_or_array, metadata=None, *, preserve_hdr=True) -> PIL.Image.Image`: Zero-copy PIL conversion with ICC, EXIF, XMP, `jxl_boxes`, and `LA` mode support.
+- `from_pil(image) -> tuple[np.ndarray, dict]`: Extracts C-contiguous NumPy array and metadata dict (`icc`, `exif`, `xmp`, `boxes`).
 - `to_tensor(array_or_bytes, *, permute_chw=False, channels_last=False, normalize=False, device=None) -> torch.Tensor`: Zero-copy tensor wrapping (default contiguous HWC).
-- `from_tensor(tensor) -> np.ndarray`: Converts GPU/CPU PyTorch Tensor back to NumPy HWC array.
-- `decode_into_tensor(data: bytes, tensor, *, is_jpeg=None) -> Metadata | JpegInfo`: Zero-allocation decode directly into Pinned or Shared Memory Tensor.
+- `from_tensor(tensor, *, layout="auto") -> np.ndarray`: Converts GPU/CPU PyTorch Tensor back to NumPy HWC array (`layout`: `"auto"`, `"hwc"`, or `"chw"`).
+- `decode_into_tensor(data: bytes, tensor, *, is_jpeg=None) -> Metadata | JpegInfo`: Zero-allocation decode directly into a contiguous CPU (including Pinned or Shared Memory) Tensor without autograd tracking.
+
+### Custom Metadata & JUMBF (ISO/IEC 19566-5)
+- `BoxSpec`: Type alias `tuple[str, bytes] | tuple[str, bytes, bool]` for `(fourcc, data)` (uncompressed by default) or `(fourcc, data, compress)` (optional Brotli `brob` wrapping).
+- `pack_jumbf(label: str, data: str | bytes | bytearray | memoryview | dict | list, *, media_type: str | None = None) -> tuple[str, bytes]`: Packs text, JSON, or binary data into a standard JUMBF (`"jumb"`) box tuple ready for `boxes=[...]`.
+- `unpack_jumbf(box_data: bytes) -> tuple[str, Any, str]`: Unpacks a `"jumb"` box payload into `(label, value, content_type)`.
 
 ### High-Throughput Batch Operations
 - `read_batch(sources, *, max_workers=None, dtype=None, channels=None) -> list[tuple[Metadata | JpegInfo, np.ndarray]]`: Multi-core parallel batch decode releasing Python GIL.
-- `transcode_batch(sources, output_dir, *, target_format="jxl", max_workers=None) -> list[str]`: Multi-core parallel lossless dataset transcoding.
+- `transcode_batch(sources, output_dir, *, target_format="jxl", max_workers=None) -> list[str]`: Multi-core parallel lossless dataset transcoding (validates against output filename collisions).
 
 ### Metadata Probing (Fast, Zero Pixel Allocation)
 - `probe(data: bytes) -> Metadata`
@@ -440,16 +463,16 @@ uv run python -m tests.test_benchmark --category concurrency
 - `async_jpeg_read_into(path: str | os.PathLike, out: np.ndarray) -> JpegInfo`
 
 ### Concurrency & Thread Control
-- `set_num_threads(num_threads: int) -> None`: `0` for auto-detect, `1` for single-thread bypass, `>1` for explicit worker count.
+- `set_num_threads(num_threads: int) -> None`: `0` for adaptive auto mode, `1` for single-thread bypass, `>1` for explicit worker count.
 - `get_num_threads() -> int`
 
 ### JXL Bytes API
 - `decode(data: bytes, *, dtype: str | None = None) -> tuple[Metadata, bytes]`
-- `encode(data, width, height, *, lossless=False, quality=1.0, speed=EncoderSpeed.Squirrel, num_channels=4, exif=None, xmp=None, icc=None, dtype=None, intensity_target=None) -> bytes`
+- `encode(data, width, height, *, lossless=False, quality=1.0, speed=EncoderSpeed.Squirrel, num_channels=4, exif=None, xmp=None, icc=None, intensity_target=None, boxes=None) -> bytes`
 
 ### JXL NumPy API
 - `decode_to_numpy(data: bytes, *, dtype: str | None = None) -> tuple[Metadata, np.ndarray]`
-- `encode_from_numpy(array: np.ndarray, *, lossless=False, quality=1.0, speed=EncoderSpeed.Squirrel, exif=None, xmp=None, icc=None, intensity_target=None) -> bytes`
+- `encode_from_numpy(array: np.ndarray, *, lossless=False, quality=1.0, speed=EncoderSpeed.Squirrel, exif=None, xmp=None, icc=None, intensity_target=None, boxes=None) -> bytes`
 
 ### JXL File I/O API
 - `read(path, *, dtype: str | None = None) -> tuple[Metadata, bytes]`
@@ -478,7 +501,7 @@ uv run python -m tests.test_benchmark --category concurrency
 - `jxl_file_to_jpeg(jxl_path: str, jpeg_path: str) -> int`
 
 ### Async API
-All sync functions have async variants prefixed with `async_` (JXL) or `async_jpeg_` (JPEG).
+All core JXL, JPEG, and lossless transcoding sync functions have `async_` variants (`async_probe*`, `async_decode*`, `async_encode*`, `async_read*`, `async_write*`, `async_jpeg_*`, `async_jxl_to_jpeg`, `async_jxl_file_to_jpeg`).
 
 ### Types
 - `Metadata`: Image metadata with properties:
@@ -487,10 +510,12 @@ All sync functions have async variants prefixed with `async_` (JXL) or `async_jp
   - `bits_per_sample: int` (e.g. 8, 16, 32)
   - `intensity_target: float` (HDR peak nits)
   - `min_nits: float`
-  - `icc: bytes | None`, `exif: bytes | None`, `xmp: bytes | None`
+  - `orientation: int` (EXIF orientation `1..8`)
+  - `icc: bytes | None`, `icc_profile: bytes | None`, `exif: bytes | None`, `xmp: bytes | None`
+  - `boxes: list[tuple[str, bytes]]` (all non-system ISOBMFF boxes in original order, e.g. `"jumb"`, custom FourCCs)
 - `JpegInfo`: JPEG image dimensions and metadata:
   - `width: int`, `height: int`, `num_channels: int`
-  - `icc: bytes | None`, `exif: bytes | None`
+  - `icc: bytes | None`, `icc_profile: bytes | None`, `exif: bytes | None`
 - `EncoderSpeed`: JXL compression effort (`Lightning` → `Tortoise`).
 
 ## License
